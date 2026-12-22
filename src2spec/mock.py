@@ -31,6 +31,14 @@ class BuildResult:
     rpms: list[Path] = field(default_factory=list)
     srpm: Path | None = None
 
+    @classmethod
+    def from_resultdir(cls, resultdir: Path) -> "BuildResult":
+        """A successful build recorded earlier."""
+        rpms = sorted(p for p in resultdir.glob("*.rpm") if not p.name.endswith(".src.rpm"))
+        srpms = sorted(resultdir.glob("*.src.rpm"))
+        return cls(Outcome.SUCCESS, resultdir, 0, rpms=rpms,
+                   srpm=srpms[0] if srpms else None)
+
     @property
     def build_log(self) -> Path:
         return self.resultdir / "build.log"

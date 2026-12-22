@@ -57,8 +57,21 @@ def wrap_description(text: str, width: int = 79) -> str:
                                                subsequent_indent="  ")
                                  for ln in lines))
         else:
-            out.append(textwrap.fill(" ".join(p.split()), width))
+            out.append(_fill_prose(" ".join(p.split()), width))
     return "\n\n".join(out)
+
+
+_TAG_LIKE = re.compile(r"^[A-Za-z][\w()-]*:")
+
+
+def _fill_prose(text: str, width: int) -> str:
+    """textwrap.fill, avoiding lines that start like a spec tag ("name: value"),
+    which rpmlint reports as tag-in-description."""
+    for w in range(width, width - 15, -1):
+        filled = textwrap.fill(text, w)
+        if not any(_TAG_LIKE.match(ln) for ln in filled.splitlines()[1:]):
+            return filled
+    return textwrap.fill(text, width)
 
 
 def _sort_buildrequires(brs: list[str]) -> list[str]:

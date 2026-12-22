@@ -17,6 +17,7 @@ from .detect.buildsys import available_names, detect_build_systems
 from .files import harvest
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
+from . import review as rv
 from .logparse import analyze, failed_tests, network_failure
 from .resolve import Resolver, resolve_want
 from .spec.edit import (add_buildrequires, add_meson_args, apply_harvest,
@@ -25,7 +26,7 @@ from .spec.edit import (add_buildrequires, add_meson_args, apply_harvest,
                         has_check, remove_buildrequires, remove_todo)
 from .spec.render import SpecContext, default_packager, render
 from .state import Confidence as C
-from .state import STATE_DIR, Session
+from .state import STATE_DIR, STATE_FILE, Session
 
 FEDORA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 DOC_FILE_RE = re.compile(r"^(README|NEWS|CHANGELOG|CHANGES|AUTHORS)(\.(md|rst|txt))?$",
@@ -67,7 +68,8 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("-o", "--outdir", type=Path,
                      help="output directory (default: ./<name>)")
     new.add_argument("--force", action="store_true",
-                     help="overwrite an existing session in the output directory")
+                     help="discard an existing session in the output directory "
+                          "(default: resume it if no spec was written yet)")
     meta = new.add_argument_group("package metadata (skips detection and prompting)")
     meta.add_argument("--name")
     meta.add_argument("--pkg-version", dest="pkg_version", metavar="VERSION")
@@ -96,6 +98,15 @@ def build_parser() -> argparse.ArgumentParser:
                        help="apply harvested file lists without asking")
     _add_build_args(build)
     build.set_defaults(func=cmd_build)
+
+    review = sub.add_parser("review", help="run rpmlint and fedora-review on the last "
+                                           "successful build")
+    review.add_argument("outdir", type=Path, nargs="?", default=Path.cwd(),
+                        help="session directory (default: current directory)")
+    review.add_argument("-y", "--non-interactive", action="store_true",
+                        help="apply automatic fixes without asking")
+    _add_build_args(review)
+    review.set_defaults(func=cmd_review)
     return p
 
 
@@ -107,6 +118,11 @@ def _add_build_args(group) -> None:
                        help=f"mock configuration (default: {DEFAULT_ROOT})")
     group.add_argument("--max-iterations", type=int, default=8,
                        help="maximum mock builds before giving up (default: 8)")
+    group.add_argument("--no-review", action="store_true",
+                       help="skip rpmlint and fedora-review after a successful build")
+    group.add_argument("--no-fedora-review", action="store_true",
+                       help="run rpmlint but not fedora-review (which takes a few "
+                            "minutes)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -134,13 +150,26 @@ def _guess_name(source: str) -> str:
 
 def cmd_new(args: argparse.Namespace) -> int:
     outdir = (args.outdir or Path.cwd() / (args.name or _guess_name(args.source))).resolve()
-    if (outdir / STATE_DIR).exists() and not args.force:
-        log(f"error: {outdir} already contains a src2spec session; use --force to "
-            "start over")
-        return 1
-    if (outdir / STATE_DIR).exists():
+    session = None
+    if (outdir / STATE_DIR / STATE_FILE).exists() and not args.force:
+        session = Session.load(outdir)
+        if "render" in session.stages_done:
+            log(f"error: {outdir} already has a spec from src2spec; continue with "
+                f"`src2spec build` or `src2spec review`, or use --force to start over")
+            return 1
+        if session.data.get("source") not in (None, args.source):
+            log(f"error: {outdir} holds a session for {session.data['source']}; use "
+                "--force to start over")
+            return 1
+        log(f"Resuming the unfinished session in {outdir}")
+    elif (outdir / STATE_DIR).exists():
+        if not args.force:
+            log(f"error: {outdir} already contains a src2spec session; use --force to "
+                "start over")
+            return 1
         shutil.rmtree(outdir / STATE_DIR)
-    session = Session(outdir=outdir)
+    if session is None:
+        session = Session(outdir=outdir)
     facts = session.facts
     for key, value in (("name", args.name), ("version", args.pkg_version),
                        ("summary", args.summary), ("license", args.license),
@@ -148,10 +177,16 @@ def cmd_new(args: argparse.Namespace) -> int:
         if value:
             facts.set_user(key, value, source="command line")
     session.data["autospec"] = not args.no_autospec
+    session.data["source"] = args.source
     session.save()
 
-    # 1. Acquire
-    acq = acquire(args.source, session.state_dir, tag=args.tag, log=log)
+    # 1. Acquire (reused when resuming)
+    prev = session.data.get("acquired")
+    if "acquire" in session.stages_done and prev and Path(prev["tree"]).is_dir():
+        acq = Acquired.from_json(prev)
+        log(f"Using the sources fetched earlier: {acq.tree}")
+    else:
+        acq = acquire(args.source, session.state_dir, tag=args.tag, log=log)
     session.data["acquired"] = acq.to_json()
     tree = Path(acq.tree)
     if acq.project_url:
@@ -173,8 +208,37 @@ def cmd_new(args: argparse.Namespace) -> int:
     _check_name_agreement(facts, acq)
     session.mark_done("detect")
 
-    # 3. Confirm
+    # 3. Confirm (answers are saved even if interrupted, for resuming)
     prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
+    try:
+        det = _confirm(facts, prompter, detections)
+    finally:
+        session.save()
+    session.mark_done("confirm")
+
+    # 4. Render
+    for note in det.notes:
+        log(f"  note: {note}")
+    resolver = Resolver(available=False if args.no_resolve else None)
+    _resolve_buildrequires(det, resolver)
+    ctx = _make_context(session, acq, det, tree)
+    spec_path = outdir / f"{facts.value('name')}.spec"
+    spec_path.write_text(render(ctx))
+    session.data["spec"] = spec_path.name
+    session.mark_done("render")
+
+    log(f"\nWrote {spec_path}")
+    log(f"Sources are in {outdir}")
+    if args.no_build:
+        log(f"Next: src2spec build {outdir}")
+        return 0
+    if not prompter.yes_no("Build in mock now?", default=True):
+        log(f"Later: src2spec build {outdir}")
+        return 0
+    return run_build(session, prompter, args)
+
+
+def _confirm(facts, prompter: Prompter, detections):
     log("\nPackage information:")
     detected = [d.name for d in detections]
     build_system = prompter.confirm_fact(
@@ -203,40 +267,47 @@ def cmd_new(args: argparse.Namespace) -> int:
         log(f"  {problem.severity}: {problem.message}")
     prompter.confirm_fact(facts, "url", "URL")
     prompter.confirm_fact(facts, "description", "Description", multiline=True)
-    session.mark_done("confirm")
+    return det
 
-    # 4. Render
-    for note in det.notes:
-        log(f"  note: {note}")
-    resolver = Resolver(available=False if args.no_resolve else None)
-    _resolve_buildrequires(det, resolver)
-    ctx = _make_context(session, acq, det, tree)
-    spec_path = outdir / f"{facts.value('name')}.spec"
-    spec_path.write_text(render(ctx))
-    session.data["spec"] = spec_path.name
-    session.mark_done("render")
 
-    log(f"\nWrote {spec_path}")
-    log(f"Sources are in {outdir}")
-    if args.no_build:
-        log(f"Next: src2spec build {outdir}")
-        return 0
-    if not prompter.yes_no("Build in mock now?", default=True):
-        log(f"Later: src2spec build {outdir}")
-        return 0
-    return run_build(session, prompter, root=args.mock_root,
-                     max_iterations=args.max_iterations, no_resolve=args.no_resolve)
+def _load_session(outdir: Path) -> Session | None:
+    outdir = outdir.resolve()
+    if not (outdir / STATE_DIR / STATE_FILE).is_file():
+        log(f"error: {outdir} is not a src2spec session directory")
+        return None
+    session = Session.load(outdir)
+    if "spec" not in session.data:
+        log(f"error: no spec was written in {outdir} yet; finish `src2spec new` first "
+            "(running it again resumes the session)")
+        return None
+    return session
 
 
 def cmd_build(args: argparse.Namespace) -> int:
-    outdir = args.outdir.resolve()
-    if not (outdir / STATE_DIR).is_dir():
-        log(f"error: {outdir} is not a src2spec session directory")
+    session = _load_session(args.outdir)
+    if session is None:
         return 1
-    session = Session.load(outdir)
     prompter = Prompter(interactive=not args.non_interactive)
-    return run_build(session, prompter, root=args.mock_root,
-                     max_iterations=args.max_iterations, no_resolve=args.no_resolve)
+    return run_build(session, prompter, args)
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    session = _load_session(args.outdir)
+    if session is None:
+        return 1
+    prompter = Prompter(interactive=not args.non_interactive)
+    last = next((b for b in reversed(session.data.get("builds", []))
+                 if b["outcome"] == Outcome.SUCCESS.value), None)
+    if last is None or not Path(last["resultdir"]).is_dir():
+        log("No successful build to review; run `src2spec build` first.")
+        return 1
+    from .mock import BuildResult
+    result = BuildResult.from_resultdir(Path(last["resultdir"]))
+    changed = run_review(session, result, prompter, args)
+    if changed:
+        log("The spec changed; rebuilding to check the fixes.")
+        return run_build(session, prompter, args)
+    return 0
 
 
 def _next_resultdir(session: Session) -> Path:
@@ -253,10 +324,25 @@ def _record(session: Session, result, nocheck: bool) -> None:
     session.save()
 
 
-def run_build(session: Session, prompter: Prompter, *, root: str,
-              max_iterations: int, no_resolve: bool = False) -> int:
+def run_build(session: Session, prompter: Prompter, args) -> int:
+    """Build until mock succeeds, then review; rebuild while the review fixes things."""
+    for _ in range(3):
+        rc, result = _build_loop(session, prompter, root=args.mock_root,
+                                 max_iterations=args.max_iterations,
+                                 no_resolve=args.no_resolve)
+        if rc != 0 or args.no_review:
+            return rc
+        if not run_review(session, result, prompter, args):
+            return 0
+        log("\nRebuilding with the review fixes.")
+    log("The review keeps finding things to fix; stopping here.")
+    return 0
+
+
+def _build_loop(session: Session, prompter: Prompter, *, root: str,
+                max_iterations: int, no_resolve: bool = False):
     """Build with --nocheck, harvesting unpackaged files until the build succeeds;
-    then build again with %check if the spec has one."""
+    then build again with %check if the spec has one. Returns (rc, last result)."""
     spec = session.outdir / session.data["spec"]
     name = session.facts.value("name")
     runner = MockRunner(root=root, log=log)
@@ -286,7 +372,7 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
                 log(f"  note: {note}")
             if not prompter.yes_no("Apply these changes to the spec?", default=True):
                 log(f"Spec left unchanged; see {result.build_log}")
-                return 1
+                return 1, result
             apply_harvest(spec, h, name, files_sub=session.data.get("files_sub"))
             log(f"Updated {spec.name}; rebuilding.")
             continue
@@ -300,13 +386,13 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
                     log(f"Removed {', '.join(removed)}; rebuilding.")
                     continue
             log(f"Correct them in {spec} and run `src2spec build` again.")
-            return 1
+            return 1, result
         if result.outcome is Outcome.MISSING_FILES:
             log("\n%files lists paths that were not installed:")
             for p in result.missing:
                 log(f"  {p}")
             log(f"Fix %files in {spec} and run `src2spec build` again.")
-            return 1
+            return 1, result
         log(f"\nBuild failed (attempt {attempt}). Last lines of the log:\n")
         log(result.log_tail())
         log(f"\nFull logs: {result.resultdir}")
@@ -314,21 +400,21 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
                              resolver, prompter, tried):
             session.save()
             continue
-        return 1
+        return 1, result
     else:
         log(f"Giving up after {max_iterations} builds; see {result.resultdir}")
-        return 1
+        return 1, result
 
     if not has_check(spec):
         log("The spec has no %check section; consider adding tests.")
-        return _report_success(result)
+        return _report_success(result), result
     log("Running the build again with %check.")
     tree = Path(session.data["acquired"]["tree"])
     for _ in range(max_iterations):
         result = runner.build(spec, session.sources_dir, _next_resultdir(session))
         _record(session, result, nocheck=False)
         if result.outcome is Outcome.SUCCESS:
-            return _report_success(result)
+            return _report_success(result), result
         log("\n%check failed. Last lines of the log:\n")
         log(result.log_tail())
         log(f"\nFull logs: {result.resultdir}")
@@ -336,10 +422,76 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
             session.save()
             continue
         if not _handle_test_failures(result, spec, prompter):
-            return 1
+            return 1, result
         log("Rebuilding with %check.")
     log(f"Giving up after {max_iterations} builds; see {result.resultdir}")
-    return 1
+    return 1, result
+
+
+def run_review(session: Session, result, prompter: Prompter, args) -> bool:
+    """rpmlint, then fedora-review; True if the spec changed and needs a rebuild."""
+    spec = session.outdir / session.data["spec"]
+    name = session.facts.value("name")
+    rpmlintrc = session.outdir / f"{name}.rpmlintrc"
+    built = [p for p in [result.srpm, *result.rpms] if p]
+    findings = rv.run_rpmlint([spec, *built], rpmlintrc)
+    if findings is None:
+        log("rpmlint is not installed; skipping the review (dnf install rpmlint).")
+        return False
+    log(f"\nrpmlint: {len(findings)} finding(s).")
+    ctx = rv.FixContext(spec=spec, name=name,
+                        build_system=session.facts.value("build_system", ""),
+                        prompter=prompter, rpmlintrc=rpmlintrc)
+    before = spec.read_text()
+    report = rv.apply_rules(findings, ctx)
+    for advice, fs in report.fixed:
+        log(f"  fixed: {advice}")
+        for f in fs[:5]:
+            log(f"    {f}")
+    for check, advice, fs in report.advice:
+        log(f"  {check}: {advice}" if advice else f"  {check}")
+        for f in fs[:5]:
+            log(f"    {f}")
+        if len(fs) > 5:
+            log(f"    ... and {len(fs) - 5} more")
+    if report.rebuild and spec.read_text() != before:
+        if prompter.interactive:
+            log("")
+            log(_diff(before, spec.read_text(), spec.name))
+            if not prompter.yes_no("Keep these changes and rebuild?", default=True):
+                spec.write_text(before)
+                return False
+        return True
+    session.data["reviewed"] = str(result.resultdir)
+    session.save()
+    if args.no_fedora_review:
+        return False
+    out = rv.run_fedora_review(name, spec, built, session.state_dir / "review",
+                               args.mock_root, log)
+    if out is None:
+        log("fedora-review is not installed; skipping it (dnf install fedora-review).")
+        return False
+    items, report_path = out
+    failures = rv.review_failures(items)
+    pending = sum(1 for i in items if i.result == "pending")
+    if failures:
+        log(f"\nfedora-review: {len(failures)} failed check(s):")
+        for item in failures:
+            log(f"  [!] {item.text}")
+            if item.note:
+                log(f"      {item.note}")
+    else:
+        log("\nfedora-review: no failed checks.")
+    if pending:
+        log(f"  {pending} item(s) need a manual check; see {report_path}")
+    return False
+
+
+def _diff(old: str, new: str, name: str) -> str:
+    import difflib
+    return "".join(difflib.unified_diff(old.splitlines(keepends=True),
+                                        new.splitlines(keepends=True),
+                                        f"a/{name}", f"b/{name}")).rstrip()
 
 
 def _handle_test_failures(result, spec: Path, prompter: Prompter) -> bool:

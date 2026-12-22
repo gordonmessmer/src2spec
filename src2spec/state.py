@@ -56,7 +56,11 @@ class Facts:
         return True
 
     def replace(self, key: str, value: Any, source: str, confidence: Confidence) -> None:
-        """Unconditionally set a fact (e.g. after a correction lowers confidence)."""
+        """Set a fact regardless of the current confidence (e.g. after a
+        correction lowers it), except that a user's answer is never replaced."""
+        current = self._facts.get(key)
+        if current is not None and current.confidence == Confidence.USER:
+            return
         self._facts[key] = Fact(value, source, confidence)
 
     def set_user(self, key: str, value: Any, source: str = "user") -> None:

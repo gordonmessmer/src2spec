@@ -239,12 +239,12 @@ def add_buildrequires(spec_path: Path, brs: list[str]) -> list[str]:
     return new
 
 
-def add_meson_args(spec_path: Path, args: list[str]) -> list[str]:
-    """Append arguments to the `%meson` line in %build; return those added."""
+def add_macro_args(spec_path: Path, macro: str, args: list[str]) -> list[str]:
+    """Append arguments to the `%<macro>` line in %build; return those added."""
     import re
     lines = spec_path.read_text().splitlines(keepends=True)
     for i, ln in enumerate(lines):
-        if re.match(r"^%meson(\s|$)", ln):
+        if re.match(rf"^%{re.escape(macro)}(\s|$)", ln):
             # Join a backslash-continued invocation to see existing arguments.
             j = i
             while lines[j].rstrip("\n").endswith("\\") and j + 1 < len(lines):
@@ -258,6 +258,10 @@ def add_meson_args(spec_path: Path, args: list[str]) -> list[str]:
             spec_path.write_text("".join(lines))
             return new
     return []
+
+
+def add_meson_args(spec_path: Path, args: list[str]) -> list[str]:
+    return add_macro_args(spec_path, "meson", args)
 
 
 def _rewrite_check(spec_path: Path, transform) -> bool:
@@ -337,17 +341,27 @@ def ignore_test_failures(spec_path: Path, reason: str) -> bool:
 
 
 def disable_tests(spec_path: Path, reason: str) -> bool:
-    """Comment out the test command, keeping the section and a justification."""
+    """Turn %check off with the `%bcond check 0` convention.
+
+    The justification goes above the bcond; `rpmbuild --with check` (or
+    `mock --with check`) still runs the tests. Commenting the command out
+    instead would leave macros in comments, which rpmlint flags.
+    """
     import re
-    def t(lines):
-        out = []
-        for ln in lines:
-            if re.match(_TEST_CMD, ln):
-                out += _comment(reason)
-                ln = "#" + ln
-            out.append(ln)
-        return out
-    return _rewrite_check(spec_path, t)
+    text = spec_path.read_text()
+    if re.search(r"(?m)^%bcond\s+check\b", text):
+        return False
+    changed = _rewrite_check(spec_path, lambda lines: (
+        lines if any(ln.strip() == "%if %{with check}" for ln in lines)
+        else ["%if %{with check}", *lines, "%endif"]))
+    if not changed:
+        return False
+    text = spec_path.read_text()
+    m = re.search(r"(?m)^Name:", text)
+    pos = m.start() if m else 0
+    block = "\n".join([*_comment(reason), "%bcond check 0", "", ""])
+    spec_path.write_text(text[:pos] + block + text[pos:])
+    return True
 
 
 def relative_docs(spec_path: Path) -> list[str]:

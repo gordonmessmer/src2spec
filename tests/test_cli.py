@@ -69,3 +69,30 @@ def test_name_agreement():
     assert pick("yaml", "libyaml")[0] == "libyaml"
     assert pick("cJSON", "cJSON")[0] == "cJSON"
     assert pick("foo", "bar") == ("foo", Confidence.LOW)
+
+
+def test_resume_unfinished_session(meson_tree, tmp_path):
+    from src2spec.state import Session
+    out = tmp_path / "out"
+    args = ["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
+            "--url", "https://e.org"]
+    # No summary on the command line and -y: summary is detected, so this succeeds;
+    # simulate an interruption after acquire/detect instead.
+    assert main(args + ["--summary", "S"]) == 0
+    s = Session.load(out)
+    s.stages_done = ["acquire", "detect"]
+    s.data.pop("spec")
+    s.facts.set_user("summary", "Answer given before the interruption")
+    s.save()
+    (out / "hello.spec").unlink()
+    assert main(args) == 0
+    spec = (out / "hello.spec").read_text()
+    assert "Summary:        Answer given before the interruption\n" in spec
+
+
+def test_user_facts_not_replaced():
+    from src2spec.state import Confidence, Facts
+    f = Facts()
+    f.set_user("name", "mine")
+    f.replace("name", "other", "detector", Confidence.LOW)
+    assert f.value("name") == "mine"

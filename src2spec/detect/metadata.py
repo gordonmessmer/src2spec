@@ -234,10 +234,10 @@ def tidy_summary(summary: str, name: str | None = None) -> tuple[str, list[str]]
     first = s.split(" ", 1)[0] if s else ""
     if s and s[0].islower() and not (name and first.lower() == name.lower()):
         s = s[0].upper() + s[1:]
-    if len(s) > 80:
+    if len(s) > 79:
         s = _shorten(s)
-    if len(s) > 80:
-        warnings.append(f"summary is {len(s)} characters; keep it under 80")
+    if len(s) > 79:
+        warnings.append(f"summary is {len(s)} characters; rpmlint's limit is 79")
     return s, warnings
 
 
@@ -246,6 +246,6 @@ def _shorten(s: str) -> str:
     for sep in (": ", " - ", " – ", "; ", ", which ", " which ", " with ", " that ",
                 ", "):
         head = s.split(sep, 1)[0].strip()
-        if head != s and len(head.split()) >= 2 and len(head) <= 80:
+        if head != s and len(head.split()) >= 2 and len(head) <= 79:
             return head
     return s

@@ -50,7 +50,7 @@ src2spec/
   mock.py           # mock runner (M1)
   logparse/         # build.log failure patterns -> suggested fixes (M3)
   files.py          # unpackaged-file harvest -> %files, subpackage split (M1/M4)
-  review/           # rpmlint + fedora-review, rule -> fix mapping (M5)
+  review.py         # rpmlint + fedora-review, rule -> fix mapping (M5)
 ```
 
 ## Pipeline
@@ -85,7 +85,7 @@ src2spec/
 | **M2** ✅ | CMake, Autotools, Makefile, Python detectors; license validation | Golden-spec tests on ~10 real projects |
 | **M3** ✅ | BR inference + failure-log loop | 5+-dependency project from URL to successful build interactively |
 | **M4** ✅ | `-static` handling, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
-| **M5** | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
+| **M5** ✅ | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
 | **M6** | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
 | **M7** | Other non-registry build systems: qmake, SCons, waf, Zig, plain scripts, header-only libraries | |
 | **M8** | Non-interactive/CI polish, EPEL targets, package src2spec itself, docs | |
@@ -100,7 +100,6 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
   are in M7).
 - When `%check` is disabled, drop BuildRequires that were only added for it
   (earlyoom keeps `golang` after its network-dependent Go tests are disabled).
-- M5: rpmlint spelling false positives in descriptions (e.g. Wayland jargon).
 - Autotools/CMake equivalent of Meson feature disabling: map unavailable
   dependencies to `--without-foo`/`--disable-foo` (AC_ARG_WITH/AC_ARG_ENABLE) or
   `-DWITH_FOO=OFF` (option()).
@@ -108,6 +107,18 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
   alternatives) by comparing config.log / root.log after a successful build.
 - Projects that need dependencies Fedora has retired (the_silver_searcher needs
   pcre1) can only be reported, not fixed.
+
+## Review loop (M5)
+
+After a successful build, rpmlint runs on the spec, SRPM and RPMs. Each check
+maps to a rule in `review.RULES`: *fix* (edit the spec, then rebuild),
+*explain* (advice for the packager), or *ignore* (noise, e.g. `no-documentation`
+on `-devel`). Unknown checks show `rpmlint -e`'s explanation. Spelling false
+positives can go into `<name>.rpmlintrc` filters (asked, default no). When
+rpmlint has nothing left to fix, `fedora-review --prebuilt` runs and its
+failed checks are reported. `src2spec review DIR` re-runs this on the last
+successful build. `src2spec new` resumes an interrupted session (answers
+already given are kept) until the spec is written.
 
 ## Testing
 

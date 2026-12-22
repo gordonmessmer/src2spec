@@ -47,6 +47,10 @@ class Acquired:
     def to_json(self) -> dict:
         return asdict(self)
 
+    @classmethod
+    def from_json(cls, d: dict) -> "Acquired":
+        return cls(**d)
+
 
 # --------------------------------------------------------------------------
 # Classification

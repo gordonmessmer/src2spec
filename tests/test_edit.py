@@ -150,7 +150,10 @@ def test_test_failure_edits(tmp_path):
 
     spec.write_text(SPEC)
     assert disable_tests(spec, "Tests require a running display server.")
-    assert "# Tests require a running display server.\n#%meson_test\n" in spec.read_text()
+    text = spec.read_text()
+    assert text.startswith("# Tests require a running display server.\n%bcond check 0\n\nName:")
+    assert "%check\n%if %{with check}\n%meson_test\n%endif\n" in text
+    assert not disable_tests(spec, "again")
 
 
 def test_move_docs_to_install(tmp_path):
@@ -187,4 +190,5 @@ def test_disable_tests_with_make_vars(tmp_path):
                  "%make_build VERSION=%{version} PREFIX=%{_prefix} test\n\n%files\n")
     assert disable_tests(p, "tests require network access")
     text = p.read_text()
-    assert "# tests require network access\n#%make_build VERSION=%{version}" in text
+    assert text.startswith("# tests require network access\n%bcond check 0\n")
+    assert "%if %{with check}\n%make_build VERSION=%{version} PREFIX=%{_prefix} test\n%endif" in text
