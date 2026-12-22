@@ -87,8 +87,17 @@ src2spec/
 | **M4** ✅ | `-static` handling, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
 | **M5** ✅ | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
 | **M6** ✅ | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
-| **M7** | Other non-registry build systems: qmake, SCons, waf, Zig, plain scripts, header-only libraries | |
+| **M7** | Ask when several build systems match; header-only libraries (`-devel`-only layout); qmake (Qt 5/6); plain scripts (no build system) | A header-only library, a Qt application and a script-only project each build in mock |
 | **M8** | Non-interactive/CI polish, EPEL targets, package src2spec itself, docs | |
+
+## Not planned
+
+- **Zig, waf, SCons:** not worth the effort for now. Few active projects use
+  waf or SCons, and both describe builds in Python (`wscript`, `SConstruct`)
+  that src2spec won't run on the host, so it could only offer a skeleton spec
+  plus notes. Zig needs a specific compiler version and fetches dependencies
+  from URLs at build time, so it would need vendoring. Revisit if there's
+  demand.
 
 ## Backlog from real-project runs
 
@@ -105,12 +114,98 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
   `-DWITH_FOO=OFF` (option()).
 - Prune BuildRequires that configure probed but didn't use (tmux's ncurses
   alternatives) by comparing config.log / root.log after a successful build.
-- Projects that need dependencies Fedora has retired can only be reported, not
-  fixed. (the_silver_searcher's last release needs pcre1; Fedora packages a newer
-  snapshot, which the M6 already-packaged check now points at.)
-- Registry handoff for C projects that also publish Python bindings from the
-  same repository: the PyPI match stops `-y` runs; consider preferring the
-  native build system when one is detected with high confidence.
+- Dependencies Fedora has retired (the_silver_searcher's last release needs
+  pcre1) can't come from Rawhide, but may come from Copr or a local build; see
+  "Package sources beyond Rawhide". (Fedora itself packages a newer
+  the_silver_searcher snapshot, which the M6 already-packaged check points at.)
+
+## User control: accept / edit / reject everywhere
+
+Today only the package metadata can be edited, and only when it's prompted for;
+most later decisions are yes/no, and some are made without asking. Goal: one
+consistent "accept / edit / reject" interaction wherever src2spec proposes a
+value or a change, with `-y` accepting everything as now. Until then, editing
+the spec between steps works (later edits preserve user changes).
+
+Metadata:
+- [ ] Ask when more than one build system is detected (record the top-scoring
+      one at LOW confidence, so it's prompted; `-y` still takes the top score).
+      Today a top-level pyproject.toml (score 92) silently beats Meson (90) and
+      CMake (85) at MEDIUM confidence, which isn't below the prompt threshold.
+- [ ] Show the tidied summary (period, leading name or article removed,
+      shortened) before applying it, instead of changing the user's answer
+      silently.
+- [ ] Add `--description` (or `--description-file`) alongside the other
+      metadata flags.
+- [ ] Add `--review-all` to `src2spec build` and `src2spec review`.
+
+Lists (accept all / reject all / edit in `$EDITOR`):
+- [ ] BuildRequires from static detection (`_resolve_buildrequires`), shown for
+      confirmation like the metadata, so `--review-all` covers them.
+- [ ] BuildRequires suggested from build-failure logs (currently yes/no for the
+      whole list).
+- [ ] Harvested `%files` (currently yes/no for the whole list).
+- [ ] Meson feature options disabled before the first build because a
+      dependency isn't in Rawhide (currently automatic, no prompt).
+- [ ] rpmlint spelling filters: choose per word (currently one yes/no).
+
+Spec changes (show diff; accept / reject / edit the result in `$EDITOR`):
+- [ ] Harvest edits, review fixes, and the doc-conflict move (the latter is
+      currently automatic).
+- [ ] Source0 / `%autosetup -n` / URL macroization and the packager name:
+      shown with the metadata rather than only in the written spec.
+
+## Package sources beyond Rawhide (Copr stacks, local chains)
+
+Fedora shouldn't be treated as the only source of RPMs: developers build
+stacks in Copr, including stacks meant for later review, and dependencies may
+come from a Copr project or from earlier local builds. Today dependency
+lookups always query Rawhide (`Resolver`, `--repo=rawhide`) even when
+`--mock-root` points at a config with extra repositories. As a result:
+BuildRequires that Rawhide lacks are removed (and Meson features disabled)
+before the first build without asking; dependencies found in build logs are
+reported as unavailable rather than suggested; and `--no-resolve` is the only
+workaround, at the cost of library/header -> package mapping.
+
+- [ ] Resolve against the build environment: run lookups through
+      `mock -r <root> --pm-cmd repoquery ...` so they see exactly the
+      repositories the build uses (Copr repos in the config included). Check
+      speed (chroot setup on first use) and output format; cache results per
+      root. Keep the direct `dnf repoquery` path as a fast default for the
+      stock Rawhide root if the mock path is much slower.
+- [ ] `--addrepo URL` (repeatable), passed to mock's `-a/--addrepo` and to
+      the resolver; consider a `--copr owner/project` shorthand that derives
+      the repository URL for the chroot.
+- [ ] A dependency found in no configured repository: ask instead of removing
+      it — keep it (it will be built next in the stack), disable the feature
+      (Meson today; Autotools/CMake per the backlog item), or remove it. `-y`
+      keeps today's behavior only for the stock Rawhide root.
+- [ ] Log-derived dependencies follow the same rule: resolved against the
+      configured repositories, and offered as "keep anyway" when unresolved.
+- [ ] Local stacks: build A, then B against A's RPMs. Start with `--addrepo`
+      pointing at an earlier session's result directory (a local repo made
+      with createrepo_c); later consider mock's `--chain`/`--localrepo` for
+      building several sessions in order.
+- [ ] Reword reports so "not in Rawhide" isn't presented as "can't be
+      packaged"; the already-packaged / retired checks stay Fedora-specific
+      and advisory.
+
+## Python bindings and the registry handoff
+
+- [ ] Use `[build-system] build-backend` from pyproject.toml to decide the
+      PyPI handoff. Backends that drive the native build (`mesonpy`,
+      `scikit_build_core`) or pure-Python backends mean a Python package:
+      hand off to pyp2spec, as now. A native project whose top-level
+      Meson/CMake/Autotools build installs libraries, headers or pkg-config
+      files on its own, with Python packaging as a secondary part, should
+      continue with src2spec and only mention the PyPI project. Today any
+      same-repository PyPI match triggers the handoff (and stops `-y` runs).
+- [ ] `python3-%{name}` subpackage when a native build installs Python
+      modules (today they land in the main package's `%files`), and an option
+      to build bindings packaged in a subdirectory (`python/`, `bindings/`).
+- [ ] Decide whether to keep the frozen Python detector/template as a
+      fallback for projects not on PyPI, or remove it and rely on pyp2spec
+      (check whether `pyp2spec --path` covers unpublished projects).
 
 ## Review loop (M5)
 
