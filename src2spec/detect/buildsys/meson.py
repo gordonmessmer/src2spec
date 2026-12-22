@@ -20,6 +20,8 @@ _SPECIAL_BR = {"zlib": "pkgconfig(zlib)", "gtest": "pkgconfig(gtest)",
                "gl": "pkgconfig(gl)", "sdl2": "pkgconfig(sdl2)",
                "python3": "python3-devel", "boost": "boost-devel",
                "openmp": "libgomp", "cups": "cups-devel"}
+_SKIP_PROGRAMS = {"python", "python3", "sh", "bash", "env", "meson", "ninja",
+                  "pkg-config", "pkgconf"}
 _LANG_BR = {"c": "gcc", "cpp": "gcc-c++", "objc": "gcc-objc", "objcpp": "gcc-objc++",
             "fortran": "gcc-gfortran", "vala": "vala", "rust": "rust", "d": "ldc",
             "cython": "python3-Cython", "cuda": None, "java": "java-devel",
@@ -99,6 +101,14 @@ def _literal(raw: str | None) -> str | None:
     return m[1] if m else None
 
 
+def _first_program(raw: str) -> str | None:
+    """'scdoc' -> scdoc; ['python3', 'python'] -> python3; anything computed -> None."""
+    raw = raw.strip()
+    if raw.startswith("["):
+        raw = raw[1:].split(",", 1)[0]
+    return _literal(raw.rstrip("]"))
+
+
 class MesonDetector(Detector):
     name = "meson"
 
@@ -165,6 +175,22 @@ class MesonDetector(Detector):
                 if optional:
                     det.notes.append(f"optional dependency {dep} -> {br}")
                 brs.append(br)
+            for args in _call_args(text, "find_program"):
+                pos, kw = _split_args(args)
+                req = kw.get("required", "true").strip()
+                if req == "false":
+                    continue
+                # Fedora's %meson uses --auto-features=enabled, so programs gated
+                # on a feature option are effectively required.
+                # Only a literal first name counts (later ones are fallbacks;
+                # computed names like dep.get_variable(...) can't be resolved
+                # statically). Skip in-tree scripts and toolchain programs.
+                first = _first_program(pos[0]) if pos else None
+                if first and "/" not in first and first not in _SKIP_PROGRAMS:
+                    brs.append(f"/usr/bin/{first}")
+                    if req != "true":
+                        det.notes.append(f"program {first} is optional upstream "
+                                         f"(required: {req}) but enabled by %meson")
             if _call_args(text, "test") or _call_args(text, "benchmark"):
                 det.has_tests = True
             if re.search(r"\bimport\s*\(\s*'gnome'\s*\)", text):

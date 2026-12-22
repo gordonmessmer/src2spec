@@ -14,7 +14,10 @@ from .acquire import (Acquired, AcquireError, acquire, expand, is_archive_name,
                       repo_name_from_url, source_filename, _name_from_archive)
 from .detect import metadata
 from .detect.buildsys import available_names, detect_build_systems
+from .files import harvest
+from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
+from .spec.edit import apply_harvest, has_check
 from .spec.render import SpecContext, default_packager, render
 from .state import Confidence as C
 from .state import STATE_DIR, Session
@@ -76,15 +79,33 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--no-autospec", action="store_true",
                       help="use Release: 1%%{?dist} and a manual %%changelog "
                            "instead of rpmautospec")
+    mode.add_argument("--no-build", action="store_true",
+                      help="only write the spec; don't run mock")
+    _add_build_args(mode)
     new.set_defaults(func=cmd_new)
+
+    build = sub.add_parser("build", help="build in mock, harvesting the file list")
+    build.add_argument("outdir", type=Path, nargs="?", default=Path.cwd(),
+                       help="session directory (default: current directory)")
+    build.add_argument("-y", "--non-interactive", action="store_true",
+                       help="apply harvested file lists without asking")
+    _add_build_args(build)
+    build.set_defaults(func=cmd_build)
     return p
+
+
+def _add_build_args(group) -> None:
+    group.add_argument("--mock-root", default=DEFAULT_ROOT,
+                       help=f"mock configuration (default: {DEFAULT_ROOT})")
+    group.add_argument("--max-iterations", type=int, default=4,
+                       help="maximum mock builds while harvesting files (default: 4)")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (AcquireError, PromptError) as e:
+    except (AcquireError, PromptError, MockError) as e:
         log(f"error: {e}")
         return 1
     except KeyboardInterrupt:
@@ -180,7 +201,118 @@ def cmd_new(args: argparse.Namespace) -> int:
 
     log(f"\nWrote {spec_path}")
     log(f"Sources are in {outdir}")
-    log("Next: build in mock to harvest the file list (coming in M1).")
+    if args.no_build:
+        log(f"Next: src2spec build {outdir}")
+        return 0
+    if not prompter.yes_no("Build in mock now?", default=True):
+        log(f"Later: src2spec build {outdir}")
+        return 0
+    return run_build(session, prompter, root=args.mock_root,
+                     max_iterations=args.max_iterations)
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    outdir = args.outdir.resolve()
+    if not (outdir / STATE_DIR).is_dir():
+        log(f"error: {outdir} is not a src2spec session directory")
+        return 1
+    session = Session.load(outdir)
+    prompter = Prompter(interactive=not args.non_interactive)
+    return run_build(session, prompter, root=args.mock_root,
+                     max_iterations=args.max_iterations)
+
+
+def _next_resultdir(session: Session) -> Path:
+    base = session.state_dir / "mock"
+    n = 1 + max((int(p.name) for p in base.glob("[0-9]*") if p.name.isdigit()),
+                default=0)
+    return base / str(n)
+
+
+def _record(session: Session, result, nocheck: bool) -> None:
+    session.data.setdefault("builds", []).append({
+        "resultdir": str(result.resultdir), "outcome": result.outcome.value,
+        "nocheck": nocheck})
+    session.save()
+
+
+def run_build(session: Session, prompter: Prompter, *, root: str,
+              max_iterations: int) -> int:
+    """Build with --nocheck, harvesting unpackaged files until the build succeeds;
+    then build again with %check if the spec has one."""
+    spec = session.outdir / session.data["spec"]
+    name = session.facts.value("name")
+    runner = MockRunner(root=root, log=log)
+    runner.check_available()
+
+    for attempt in range(1, max_iterations + 1):
+        result = runner.build(spec, session.sources_dir, _next_resultdir(session),
+                              nocheck=True)
+        _record(session, result, nocheck=True)
+        if result.outcome is Outcome.SUCCESS:
+            log("Build succeeded.")
+            break
+        if result.outcome is Outcome.UNPACKAGED:
+            h = harvest(result.unpackaged, name)
+            log(f"\n{len(result.unpackaged)} installed file(s) are not in %files. "
+                "Proposed changes:")
+            for line in _describe_harvest(h):
+                log(f"  {line}")
+            for note in h.notes:
+                log(f"  note: {note}")
+            if not prompter.yes_no("Apply these changes to the spec?", default=True):
+                log(f"Spec left unchanged; see {result.build_log}")
+                return 1
+            apply_harvest(spec, h, name)
+            log(f"Updated {spec.name}; rebuilding.")
+            continue
+        if result.outcome is Outcome.DEPS_UNRESOLVED:
+            log("\nThese BuildRequires could not be installed in the buildroot:")
+            for br in result.unresolved:
+                log(f"  {br}")
+            log(f"Correct them in {spec} and run `src2spec build` again.")
+            return 1
+        if result.outcome is Outcome.MISSING_FILES:
+            log("\n%files lists paths that were not installed:")
+            for p in result.missing:
+                log(f"  {p}")
+            log(f"Fix %files in {spec} and run `src2spec build` again.")
+            return 1
+        log(f"\nBuild failed (attempt {attempt}). Last lines of the log:\n")
+        log(result.log_tail())
+        log(f"\nFull logs: {result.resultdir}")
+        return 1
+    else:
+        log(f"Giving up after {max_iterations} builds; see {result.resultdir}")
+        return 1
+
+    if not has_check(spec):
+        log("The spec has no %check section; consider adding tests.")
+        return _report_success(result)
+    log("Running the build again with %check.")
+    result = runner.build(spec, session.sources_dir, _next_resultdir(session))
+    _record(session, result, nocheck=False)
+    if result.outcome is not Outcome.SUCCESS:
+        log("\n%check failed. Last lines of the log:\n")
+        log(result.log_tail())
+        log(f"\nFull logs: {result.resultdir}")
+        return 1
+    return _report_success(result)
+
+
+def _describe_harvest(h) -> list[str]:
+    lines = [f"%install: {ln}" for ln in h.install_extra]
+    lines += [f"%install: %find_lang {d}" for d in h.lang_domains]
+    lines += [f"%files: {e}" for e in h.main]
+    lines += [f"%files devel: {e}" for e in h.devel]
+    return lines
+
+
+def _report_success(result) -> int:
+    log("\nBuild succeeded. Packages:")
+    for rpm in [result.srpm, *result.rpms]:
+        if rpm:
+            log(f"  {rpm}")
     return 0
 
 

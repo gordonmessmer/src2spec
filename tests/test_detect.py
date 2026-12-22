@@ -67,3 +67,28 @@ def test_readme_markup_stripped():
     para = metadata._first_paragraph(
         "# x\n\nUses the `wl_output` protocol, **fast** and _small_ with snake_case.\n")
     assert para == "Uses the wl_output protocol, fast and small with snake_case."
+
+
+def test_meson_find_program(tmp_path):
+    (tmp_path / "meson.build").write_text(
+        "project('x', 'c')\n"
+        "scdoc = find_program('scdoc', required: get_option('man-pages'))\n"
+        "git = find_program('git', required: false)\n"
+        "gen = find_program('scripts/gen.py')\n"
+        "wl = find_program('wayland-scanner', native: true)\n"
+        "ws = find_program(dep.get_variable('wayland_scanner'), native: true)\n"
+        "py = find_program(['python3', 'python'])\n")
+    [det] = detect_build_systems(tmp_path)
+    assert "/usr/bin/scdoc" in det.buildrequires
+    assert "/usr/bin/wayland-scanner" in det.buildrequires
+    assert not any("git" in b or "gen.py" in b or "wayland_scanner" in b or "python" in b
+                   for b in det.buildrequires)
+
+
+def test_tidy_summary_variants():
+    t = metadata.tidy_summary
+    assert t("inih (INI Not Invented Here) is a simple .INI file parser written in C",
+             "inih")[0] == "Simple .INI file parser written in C"
+    assert t("swaybg - wallpaper tool for Wayland", "swaybg")[0] == "Wallpaper tool for Wayland"
+    assert t("inih bindings for Lua", "inih")[0] == "inih bindings for Lua"
+    assert t("Isolated thing", "is")[0] == "Isolated thing"

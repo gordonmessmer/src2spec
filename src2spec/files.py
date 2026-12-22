@@ -1,0 +1,238 @@
+"""Turn the list of installed-but-unpackaged files into %files entries."""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+
+# Longest/most specific prefixes first. Values are Fedora Rawhide macros.
+PATH_MACROS: list[tuple[str, str]] = [
+    ("/usr/lib/systemd/system-preset", "%{_presetdir}"),
+    ("/usr/lib/systemd/system", "%{_unitdir}"),
+    ("/usr/lib/systemd/user", "%{_userunitdir}"),
+    ("/usr/lib/sysusers.d", "%{_sysusersdir}"),
+    ("/usr/lib/tmpfiles.d", "%{_tmpfilesdir}"),
+    ("/usr/lib/udev/rules.d", "%{_udevrulesdir}"),
+    ("/usr/lib/modules-load.d", "%{_modulesloaddir}"),
+    ("/usr/share/bash-completion/completions", "%{bash_completions_dir}"),
+    ("/usr/share/zsh/site-functions", "%{zsh_completions_dir}"),
+    ("/usr/share/fish/vendor_completions.d", "%{fish_completions_dir}"),
+    ("/usr/share/metainfo", "%{_metainfodir}"),
+    ("/usr/share/man", "%{_mandir}"),
+    ("/usr/share/info", "%{_infodir}"),
+    ("/usr/share/doc", "%{_docdir}"),
+    ("/usr/share", "%{_datadir}"),
+    ("/usr/include", "%{_includedir}"),
+    ("/usr/libexec", "%{_libexecdir}"),
+    ("/usr/lib64", "%{_libdir}"),
+    ("/usr/lib", "%{_prefix}/lib"),
+    ("/usr/bin", "%{_bindir}"),
+    ("/usr/sbin", "%{_sbindir}"),
+    ("/etc", "%{_sysconfdir}"),
+    ("/var/lib", "%{_sharedstatedir}"),
+    ("/var", "%{_localstatedir}"),
+    ("/run", "%{_rundir}"),
+    ("/usr", "%{_prefix}"),
+]
+
+# Directories under which a package-named subdirectory is owned wholesale.
+COLLAPSIBLE_PARENTS = ["/usr/share", "/usr/lib64", "/usr/lib", "/usr/libexec",
+                       "/usr/include", "/etc", "/usr/share/doc", "/var/lib"]
+
+# Shared directories that must never be owned by a leaf package.
+SHARED_DIRS = {
+    "/usr/share/applications", "/usr/share/icons", "/usr/share/metainfo",
+    "/usr/share/man", "/usr/share/locale", "/usr/share/pixmaps", "/usr/share/info",
+    "/usr/share/pkgconfig", "/usr/share/dbus-1", "/usr/share/glib-2.0",
+    "/usr/share/mime", "/usr/share/bash-completion", "/usr/share/zsh",
+    "/usr/share/fish", "/usr/share/doc", "/usr/share/licenses", "/usr/share/help",
+    "/usr/share/aclocal", "/usr/share/cmake", "/usr/share/gir-1.0", "/usr/share/vala",
+    "/usr/share/polkit-1", "/usr/share/fonts", "/usr/share/themes",
+    "/usr/share/thumbnailers", "/usr/share/gtk-doc", "/usr/share/X11",
+    "/usr/share/wayland-sessions", "/usr/share/xsessions",
+    "/usr/lib64/pkgconfig", "/usr/lib64/cmake", "/usr/lib64/girepository-1.0",
+    "/usr/lib/systemd", "/usr/lib/udev", "/usr/lib/sysusers.d", "/usr/lib/tmpfiles.d",
+    "/usr/lib/python3", "/usr/lib/pkgconfig", "/usr/lib/debug",
+    "/etc/xdg", "/etc/profile.d", "/etc/sysconfig", "/etc/dbus-1",
+    "/etc/systemd", "/etc/udev", "/etc/pam.d", "/etc/logrotate.d",
+}
+
+_COMPRESS_RE = re.compile(r"\.(gz|bz2|xz|zst|Z)$")
+_SOLIB_RE = re.compile(r"^(?P<stem>lib.+?\.so)\.(?P<major>\d+)(?:\.[\d.]+)?$")
+_LOCALE_RE = re.compile(r"^/usr/share/locale/[^/]+/LC_MESSAGES/(?P<domain>[^/]+)\.mo$")
+_ICON_RE = re.compile(r"^(/usr/share/icons/[^/]+/)(?P<size>[^/]+)(/.+)$")
+
+
+@dataclass
+class Harvest:
+    main: list[str] = field(default_factory=list)
+    devel: list[str] = field(default_factory=list)
+    lang_domains: list[str] = field(default_factory=list)
+    install_extra: list[str] = field(default_factory=list)   # appended to %install
+    notes: list[str] = field(default_factory=list)
+
+
+def macroize(path: str, name: str | None = None) -> str:
+    out = path
+    for prefix, macro in PATH_MACROS:
+        if path == prefix or path.startswith(prefix + "/"):
+            out = macro + path[len(prefix):]
+            break
+    if name:
+        out = out.replace(f"%{{_docdir}}/{name}", "%{_pkgdocdir}", 1)
+        parts = out.split("/")
+        for i, part in enumerate(parts):
+            if i == 0 or part.startswith("%"):
+                continue
+            if part == name:
+                parts[i] = "%{name}"
+            elif i == len(parts) - 1 and re.match(rf"^{re.escape(name)}[.-]", part):
+                parts[i] = "%{name}" + part[len(name):]
+        out = "/".join(parts)
+    return out
+
+
+def _is_devel(path: str, solib_stems: set[str]) -> bool:
+    p = PurePosixPath(path)
+    if path.startswith("/usr/include/"):
+        return True
+    if p.suffix == ".pc" and p.parent.name == "pkgconfig":
+        return True
+    if re.match(r"^/usr/(lib64|share)/cmake/", path):
+        return True
+    if path.startswith(("/usr/share/aclocal/", "/usr/share/gir-1.0/",
+                        "/usr/share/vala/vapi/")):
+        return True
+    if re.match(r"^/usr/share/man/man3/", path):
+        return True
+    # Unversioned .so symlink in libdir, but only when a versioned library exists
+    # (otherwise it is a plugin or private library and belongs in main).
+    if p.parent == PurePosixPath("/usr/lib64") and p.suffix == ".so":
+        return p.name in solib_stems
+    return False
+
+
+def _owning_dir(path: str, name: str) -> str | None:
+    """The package-specific directory that should be owned wholesale, if any."""
+    lname = name.lower()
+    stripped = lname.removeprefix("lib")
+    for parent in sorted(COLLAPSIBLE_PARENTS, key=len, reverse=True):
+        if not path.startswith(parent + "/"):
+            continue
+        rest = path[len(parent) + 1:]
+        if "/" not in rest:
+            return None        # a file directly in the parent
+        first = rest.split("/", 1)[0]
+        candidate = f"{parent}/{first}"
+        if candidate in SHARED_DIRS:
+            return None
+        f = first.lower()
+        if f == lname or f.startswith((lname + "-", lname + ".", lname + "_")) \
+                or (stripped and (f == stripped or f.startswith(stripped + "-"))):
+            return candidate
+        return None
+    return None
+
+
+# Conventional %files order: headers (for -devel), executables, libraries,
+# data, config, docs.
+_FILES_ORDER = [
+    "%{_includedir}", "%{_bindir}", "%{_sbindir}", "%{_libexecdir}", "%{_libdir}",
+    "%{_prefix}/lib", "%{_unitdir}", "%{_userunitdir}", "%{_presetdir}",
+    "%{_sysusersdir}", "%{_tmpfilesdir}", "%{_udevrulesdir}", "%{_modulesloaddir}",
+    "%{_datadir}", "%{_metainfodir}", "%{bash_completions_dir}",
+    "%{zsh_completions_dir}", "%{fish_completions_dir}", "%{_sysconfdir}",
+    "%{_sharedstatedir}", "%{_localstatedir}", "%{_rundir}", "%{_pkgdocdir}",
+    "%{_docdir}", "%{_mandir}", "%{_infodir}",
+]
+
+
+def _sort_key(entry: str) -> tuple:
+    bare = entry.split()[-1]
+    best = None
+    for i, macro in enumerate(_FILES_ORDER):
+        # Longest matching macro wins (e.g. %{_libdir} vs %{_prefix}/lib).
+        if bare.startswith(macro) and (best is None or len(macro) > len(_FILES_ORDER[best])):
+            best = i
+    return (best if best is not None else len(_FILES_ORDER), bare)
+
+
+def harvest(paths: list[str], name: str) -> Harvest:
+    h = Harvest()
+    remaining: list[str] = []
+
+    for path in paths:
+        # Debug files are reported as unpackaged until their binary is listed;
+        # after that they go to the automatic -debuginfo/-debugsource packages.
+        if path.startswith(("/usr/lib/debug/", "/usr/src/debug/")):
+            continue
+        if path.endswith(".la"):
+            line = "find %{buildroot} -name '*.la' -delete"
+            if line not in h.install_extra:
+                h.install_extra.append(line)
+            continue
+        if path.endswith(".a") and path.startswith("/usr/lib"):
+            h.install_extra.append(f"rm {macroize(path).replace('%{_', '%{buildroot}%{_', 1)}")
+            h.notes.append(f"removed static library {path} (Fedora discourages static "
+                           "libraries; add a -static subpackage if it is needed)")
+            continue
+        if path == "/usr/share/info/dir":
+            h.install_extra.append("rm -f %{buildroot}%{_infodir}/dir")
+            continue
+        if (m := _LOCALE_RE.match(path)):
+            if m["domain"] not in h.lang_domains:
+                h.lang_domains.append(m["domain"])
+            continue
+        if path.startswith("/usr/sbin/"):
+            h.notes.append(f"{path} is installed in /usr/sbin; on Rawhide %{{_sbindir}} is "
+                           "/usr/bin — pass the correct sbindir to the build system")
+        remaining.append(path)
+
+    solib_stems = {m["stem"] for p in remaining
+                   if (m := _SOLIB_RE.match(PurePosixPath(p).name))
+                   and p.startswith("/usr/lib64/")}
+
+    main_entries: dict[str, None] = {}
+    devel_entries: dict[str, None] = {}
+    icon_groups: dict[tuple[str, str], set[str]] = defaultdict(set)
+
+    for path in remaining:
+        target = devel_entries if _is_devel(path, solib_stems) else main_entries
+
+        if (owned := _owning_dir(path, name)):
+            if owned.startswith("/etc/"):
+                target[f"%dir {macroize(owned, name)}"] = None
+                target[f"%config(noreplace) {macroize(owned, name)}/*"] = None
+            else:
+                target[macroize(owned, name) + "/"] = None
+            continue
+
+        base = PurePosixPath(path).name
+        if path.startswith(("/usr/share/man/", "/usr/share/info/")):
+            target[macroize(_COMPRESS_RE.sub("", path), name) + "*"] = None
+            continue
+        if (m := _SOLIB_RE.match(base)) and path.startswith("/usr/lib64/"):
+            target[f"%{{_libdir}}/{m['stem']}.{m['major']}{{,.*}}"] = None
+            continue
+        if (m := _ICON_RE.match(path)):
+            icon_groups[(m[1], m[3])].add(m["size"])
+            continue
+        if path.startswith("/etc/"):
+            target[f"%config(noreplace) {macroize(path, name)}"] = None
+            continue
+        target[macroize(path, name)] = None
+
+    for (head, tail), sizes in icon_groups.items():
+        size_part = "*" if len(sizes) > 1 else next(iter(sizes))
+        main_entries[macroize(f"{head}{size_part}{tail}", name)] = None
+
+    if any(p.startswith(("/usr/lib/systemd/system/", "/usr/lib/systemd/user/"))
+           for p in remaining):
+        h.notes.append("systemd units installed: scriptlets (%systemd_post etc.) are "
+                       "needed (handled in a later milestone)")
+
+    h.main = sorted(main_entries, key=_sort_key)
+    h.devel = sorted(devel_entries, key=_sort_key)
+    return h

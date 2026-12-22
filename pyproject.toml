@@ -10,7 +10,7 @@ readme = "PLAN.md"
 license = "0BSD"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = ["jinja2>=3.1"]
+dependencies = ["jinja2>=3.1", "specfile>=0.30"]
 
 [project.optional-dependencies]
 test = ["pytest"]

@@ -8,7 +8,7 @@ def test_new_from_local_archive(meson_tree, tmp_path):
     with tarfile.open(arc, "w:gz") as tf:
         tf.add(meson_tree, arcname="hello-1.2.3")
     out = tmp_path / "out"
-    rc = main(["new", str(arc), "-o", str(out), "-y",
+    rc = main(["new", str(arc), "-o", str(out), "-y", "--no-build",
                "--summary", "Friendly greeter", "--url", "https://example.org/hello"])
     assert rc == 0
     spec = (out / "hello.spec").read_text()
@@ -33,7 +33,7 @@ def test_new_from_local_archive(meson_tree, tmp_path):
 
 def test_new_no_autospec(meson_tree, tmp_path):
     out = tmp_path / "out"
-    rc = main(["new", str(meson_tree), "-o", str(out), "-y", "--no-autospec",
+    rc = main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-autospec",
                "--summary", "Friendly greeter", "--url", "https://example.org/hello"])
     assert rc == 0
     spec = (out / "hello.spec").read_text()
@@ -44,7 +44,7 @@ def test_new_no_autospec(meson_tree, tmp_path):
 
 def test_refuses_existing_session(meson_tree, tmp_path):
     out = tmp_path / "out"
-    args = ["new", str(meson_tree), "-o", str(out), "-y", "--summary", "S",
+    args = ["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--summary", "S",
             "--url", "https://e.org"]
     assert main(args) == 0
     assert main(args) == 1

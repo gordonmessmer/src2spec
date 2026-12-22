@@ -75,12 +75,12 @@ src2spec/
 
 | | Scope | Exit criterion |
 |---|---|---|
-| **M0** | CLI, state model, acquisition, metadata, Meson template, rendering | Plausible spec for a simple Meson project (no mock) |
-| **M1** | mock runner, file-list harvest, path macroization | Simple C project -> spec that builds in mock with correct `%files` |
+| **M0** ✅ | CLI, state model, acquisition, metadata, Meson template, rendering | Plausible spec for a simple Meson project (no mock) |
+| **M1** | mock runner, file-list harvest, path macroization, basic `-devel` split and `%find_lang`, `specfile`-based edits | Simple C project -> spec that builds in mock with correct `%files` |
 | **M2** | CMake, Autotools, Makefile, Python detectors; license validation | Golden-spec tests on ~10 real projects |
 | **M3** | BR inference + failure-log loop | 5+-dependency project from URL to successful build interactively |
-| **M4** | Subpackage split, `%find_lang`, systemd/desktop/metainfo, test handling | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
-| **M5** | rpmlint/fedora-review integration, rules table, `specfile` edits, resume | Full loop end-to-end |
+| **M4** | `-doc`/`-static`/header-only/plugin splits, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
+| **M5** | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
 | **M6** | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
 | **M7** | Rust/Go apps outside registries (vendoring, license aggregation), Perl, qmake | |
 | **M8** | Non-interactive/CI polish, EPEL targets, package src2spec itself, docs | |

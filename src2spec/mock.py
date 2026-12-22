@@ -1,0 +1,150 @@
+"""Run builds in mock and classify the outcome."""
+
+from __future__ import annotations
+
+import enum
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_ROOT = "fedora-rawhide-x86_64"
+
+
+class Outcome(enum.Enum):
+    SUCCESS = "success"
+    UNPACKAGED = "unpackaged files"   # %install produced files missing from %files
+    MISSING_FILES = "files not found" # %files lists paths that were not installed
+    DEPS_UNRESOLVED = "unresolvable BuildRequires"
+    FAILED = "failed"                 # anything else (M3 adds detailed parsing)
+
+
+@dataclass
+class BuildResult:
+    outcome: Outcome
+    resultdir: Path
+    returncode: int
+    unpackaged: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    unresolved: list[str] = field(default_factory=list)
+    rpms: list[Path] = field(default_factory=list)
+    srpm: Path | None = None
+
+    @property
+    def build_log(self) -> Path:
+        return self.resultdir / "build.log"
+
+    @property
+    def root_log(self) -> Path:
+        return self.resultdir / "root.log"
+
+    def log_tail(self, lines: int = 30) -> str:
+        # mock.out ends with mock's own summary of what failed (buildroot
+        # installation, rpmbuild, ...); build.log is only useful past setup.
+        for p in (self.resultdir / "mock.out", self.build_log):
+            if p.is_file() and p.stat().st_size:
+                return "\n".join(p.read_text(errors="replace").splitlines()[-lines:])
+        return ""
+
+
+class MockError(Exception):
+    pass
+
+
+_UNPACKAGED_HDR = "Installed (but unpackaged) file(s) found:"
+_NO_MATCH_RE = re.compile(r"No match for argument: (\S+)")
+_NOT_FOUND_RE = re.compile(r"^\s*(?:error: )?File not found(?: by glob)?: (\S+)\s*$")
+
+
+def parse_unpackaged(log: str) -> list[str]:
+    """Paths listed after rpmbuild's 'Installed (but unpackaged)' error.
+
+    The list appears twice (once inline, once in the 'RPM build errors'
+    summary); collect all and de-duplicate, preserving order.
+    """
+    found: dict[str, None] = {}
+    lines = log.splitlines()
+    for i, line in enumerate(lines):
+        if _UNPACKAGED_HDR not in line:
+            continue
+        for nxt in lines[i + 1:]:
+            m = re.match(r"^\s+(/\S.*?)\s*$", nxt)
+            if not m:
+                break
+            found[m[1]] = None
+    return list(found)
+
+
+def parse_missing(log: str) -> list[str]:
+    """Paths from 'File not found: <BUILDROOT>/usr/...' errors, buildroot stripped."""
+    found: dict[str, None] = {}
+    for line in log.splitlines():
+        m = _NOT_FOUND_RE.match(line)
+        if m:
+            path = m[1]
+            # Strip the buildroot prefix: .../BUILDROOT/<path> or .../<nvr>.<arch>/<path>
+            m2 = re.search(r"/BUILDROOT(?:/[^/]+\.[^/]+)?(/.*)$", path)
+            found[m2[1] if m2 else path] = None
+    return list(found)
+
+
+def parse_unresolved(mock_out: str) -> list[str]:
+    """BuildRequires that dnf could not resolve while installing the buildroot."""
+    return list(dict.fromkeys(_NO_MATCH_RE.findall(mock_out)))
+
+
+def classify(returncode: int, build_log: str,
+             mock_out: str = "") -> tuple[Outcome, list[str], list[str]]:
+    unpackaged = parse_unpackaged(build_log)
+    missing = parse_missing(build_log)
+    if returncode == 0:
+        return Outcome.SUCCESS, [], []
+    if (unresolved := parse_unresolved(mock_out)):
+        return Outcome.DEPS_UNRESOLVED, [], unresolved
+    if missing:
+        return Outcome.MISSING_FILES, unpackaged, missing
+    if unpackaged:
+        return Outcome.UNPACKAGED, unpackaged, []
+    return Outcome.FAILED, [], []
+
+
+@dataclass
+class MockRunner:
+    root: str = DEFAULT_ROOT
+    log: callable = print
+
+    def check_available(self) -> None:
+        if shutil.which("mock") is None:
+            raise MockError("mock is not installed (dnf install mock; and add your "
+                            "user to the 'mock' group)")
+
+    def build(self, spec: Path, sources: Path, resultdir: Path, *,
+              nocheck: bool = False) -> BuildResult:
+        """Build an SRPM from spec+sources and rebuild it, in one mock call."""
+        self.check_available()
+        if resultdir.exists():
+            shutil.rmtree(resultdir)
+        resultdir.mkdir(parents=True)
+        cmd = ["mock", "-r", self.root, "--resultdir", str(resultdir),
+               "--spec", str(spec), "--sources", str(sources)]
+        if nocheck:
+            cmd.append("--nocheck")
+        self.log(f"Running mock ({self.root}{', no %check' if nocheck else ''}); "
+                 f"logs in {resultdir}")
+        with open(resultdir / "mock.out", "w") as out:
+            proc = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT)
+        log_text = ""
+        if (resultdir / "build.log").is_file():
+            log_text = (resultdir / "build.log").read_text(errors="replace")
+        mock_out = (resultdir / "mock.out").read_text(errors="replace")
+        outcome, unpackaged, missing = classify(proc.returncode, log_text, mock_out)
+        unresolved = missing if outcome is Outcome.DEPS_UNRESOLVED else []
+        if unresolved:
+            missing = []
+        rpms = sorted(p for p in resultdir.glob("*.rpm") if not p.name.endswith(".src.rpm"))
+        srpms = sorted(resultdir.glob("*.src.rpm"))
+        return BuildResult(outcome=outcome, resultdir=resultdir,
+                           returncode=proc.returncode, unpackaged=unpackaged,
+                           missing=missing, unresolved=unresolved, rpms=rpms,
+                           srpm=srpms[0] if srpms else None)

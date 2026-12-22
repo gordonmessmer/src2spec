@@ -181,9 +181,13 @@ def tidy_summary(summary: str, name: str | None = None) -> tuple[str, list[str]]
     warnings = []
     s = " ".join(summary.split()).rstrip(".")
     if name:
-        s = re.sub(rf"^{re.escape(name)}\s+(is|-|:)\s+", "", s, flags=re.I)
+        # "foo is ...", "foo - ...", "foo: ...", "foo (Long Name) is ..."
+        s = re.sub(rf"^{re.escape(name)}\b(\s*\([^)]{{0,60}}\))?\s*(\bis\b|-|–|:)\s*",
+                   "", s, flags=re.I)
     s = re.sub(r"^(a|an|the)\s+", "", s, flags=re.I)
-    if s and s[0].islower():
+    # Don't capitalize a leading lowercase project name ("inih" stays "inih").
+    first = s.split(" ", 1)[0] if s else ""
+    if s and s[0].islower() and not (name and first.lower() == name.lower()):
         s = s[0].upper() + s[1:]
     if len(s) > 80:
         warnings.append(f"summary is {len(s)} characters; keep it under 80")
