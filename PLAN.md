@@ -214,6 +214,50 @@ workaround, at the cost of library/header -> package mapping.
       packaged"; the already-packaged / retired checks stay Fedora-specific
       and advisory.
 
+## License detection that reduces review loops
+
+The License: tag is a frequent cause of review round-trips. Neither tool
+fills it in: rpmlint only validates the tag against Fedora's SPDX list
+(`invalid-license`); fedora-review validates it with `license-validate`
+(`CheckLicenseFieldSPDX`, after macro expansion) and runs `licensecheck -r`,
+whose output uses descriptive names, not SPDX IDs. Even its SPDX mode
+(`--shortname-scheme=spdx`) reported htop as `GPL-2`, dropping the "or later"
+from its "GPLv2+" headers (Fedora: `GPL-2.0-or-later`).
+
+src2spec today: licenses declared in build files and AppStream metadata, a
+text classifier for top-level license files (MEDIUM confidence at most), a
+small "any later version" check over the README and a few sources, and
+validation against fedora-license-data. No per-file scanning, so bundled code
+under a different license goes unnoticed.
+
+Tools in Rawhide, tried on htop: **scancode-toolkit** (32.5; per-file SPDX
+expressions, ~35 s for htop; still reported most files as
+`GPL-2.0-or-later AND GPL-2.0-only` because the "GPLv2+, see COPYING" header
+points at the GPLv2 text, so a human decision remains necessary);
+**askalono** (one license text -> SPDX ID with a score; COPYING ->
+`GPL-2.0-only`, 0.988); **reuse** (REUSE-layout projects); **licensecheck**.
+
+- [ ] Run scancode in the mock chroot (static, but keeps a large dependency
+      and untrusted input off the host); askalono / licensecheck as faster
+      fallbacks when scancode isn't wanted (`--license-scan=...`).
+- [ ] Summarize by license and directory, leaving out files that don't end
+      up in binary packages (tests, CI, `LICENSES/`, build scripts) — the
+      License tag covers what's shipped. Heuristic, so the user confirms it;
+      later, refine with the harvested file list (which sources produced
+      installed files is not knowable in general).
+- [ ] Present the breakdown for the user's decision, never at HIGH
+      confidence. Flag common conflicts: "or later" headers pointing at an
+      "only" license text, bundled directories under other licenses, files
+      with no license information, licenses not allowed in Fedora.
+- [ ] Record the reasoning in the spec: a comment above License: naming
+      which parts carry which license (common Fedora practice), and
+      `%{shrink:...}` for long expressions. Verified: rpm 6.0.2 expands it to
+      one line, rpmlint accepts it, packit's specfile exposes the expanded
+      value, and license-validate approves the result; fedora-review expands
+      tags before validating (from its source; not yet run end to end).
+- [ ] Validate with `license-validate` when installed (what fedora-review
+      uses), keeping the fedora-license-data check as the fallback.
+
 ## Python bindings and the registry handoff
 
 - [ ] Use `[build-system] build-backend` from pyproject.toml to decide the
