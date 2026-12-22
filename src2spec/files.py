@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -40,7 +41,8 @@ PATH_MACROS: list[tuple[str, str]] = [
 # Directories under which a package-named subdirectory is owned wholesale.
 COLLAPSIBLE_PARENTS = ["/usr/share", "/usr/lib64", "/usr/lib", "/usr/libexec",
                        "/usr/include", "/etc", "/usr/share/doc", "/var/lib",
-                       "/usr/lib64/cmake", "/usr/lib/cmake", "/usr/share/cmake"]
+                       "/usr/lib64/cmake", "/usr/lib/cmake", "/usr/share/cmake",
+                       "/etc/xdg"]
 
 # Shared directories that must never be owned by a leaf package.
 SHARED_DIRS = {
@@ -239,6 +241,27 @@ def harvest(paths: list[str], name: str) -> Harvest:
         h.notes.append("systemd units installed: scriptlets (%systemd_post etc.) are "
                        "needed (handled in a later milestone)")
 
-    h.main = sorted(main_entries, key=_sort_key)
-    h.devel = sorted(devel_entries, key=_sort_key)
+    h.main = sorted(_collapse_man(list(main_entries)), key=_sort_key)
+    h.devel = sorted(_collapse_man(list(devel_entries)), key=_sort_key)
     return h
+
+
+_MAN_ENTRY_RE = re.compile(r"^%\{_mandir\}/man(\w+)/(.+)\.\1\*$")
+
+
+def _collapse_man(entries: list[str], threshold: int = 4) -> list[str]:
+    """Many man pages in one section sharing the package prefix -> one glob."""
+    by_section: dict[str, list[str]] = defaultdict(list)
+    for e in entries:
+        if (m := _MAN_ENTRY_RE.match(e)):
+            by_section[m[1]].append(e)
+    out = list(entries)
+    for section, group in by_section.items():
+        if len(group) < threshold:
+            continue
+        stems = [_MAN_ENTRY_RE.match(e)[2] for e in group]
+        prefix = os.path.commonprefix(stems)
+        if prefix.startswith("%{name}") or len(prefix) >= 3:
+            out = [e for e in out if e not in group]
+            out.append(f"%{{_mandir}}/man{section}/{prefix}*.{section}*")
+    return out

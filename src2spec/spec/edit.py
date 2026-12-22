@@ -174,3 +174,49 @@ def remove_buildrequires(spec_path: Path, brs: list[str]) -> list[str]:
     if removed:
         spec_path.write_text("".join(out))
     return removed
+
+
+def buildrequires(spec_path: Path) -> list[str]:
+    import re
+    return re.findall(r"(?m)^BuildRequires:\s*(\S+)\s*$", spec_path.read_text())
+
+
+def add_buildrequires(spec_path: Path, brs: list[str]) -> list[str]:
+    """Append BuildRequires after the last existing one; return those added."""
+    import re
+    existing = set(buildrequires(spec_path))
+    new = [b for b in dict.fromkeys(brs) if b not in existing]
+    if not new:
+        return []
+    lines = spec_path.read_text().splitlines(keepends=True)
+    last = max((i for i, ln in enumerate(lines) if ln.startswith("BuildRequires:")),
+               default=None)
+    if last is None:
+        # After Source/URL lines in the preamble.
+        last = max(i for i, ln in enumerate(lines)
+                   if re.match(r"^(Source\d*|URL|License):", ln))
+    insert = [f"BuildRequires:  {b}\n" for b in new]
+    lines[last + 1:last + 1] = insert
+    spec_path.write_text("".join(lines))
+    return new
+
+
+def add_meson_args(spec_path: Path, args: list[str]) -> list[str]:
+    """Append arguments to the `%meson` line in %build; return those added."""
+    import re
+    lines = spec_path.read_text().splitlines(keepends=True)
+    for i, ln in enumerate(lines):
+        if re.match(r"^%meson(\s|$)", ln):
+            # Join a backslash-continued invocation to see existing arguments.
+            j = i
+            while lines[j].rstrip("\n").endswith("\\") and j + 1 < len(lines):
+                j += 1
+            current = "".join(lines[i:j + 1])
+            new = [a for a in args if a not in current]
+            if not new:
+                return []
+            last = lines[j].rstrip("\n")
+            lines[j] = last + "".join(f" {a}" for a in new) + "\n"
+            spec_path.write_text("".join(lines))
+            return new
+    return []

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from . import Detection, Detector
+from ...resolve import Want
 from .common import read, walk_files
 
 _OPS = {">=", "<=", "=", ">", "<", "!="}
@@ -46,6 +47,42 @@ def m4_calls(text: str, macro: str) -> list[list[str]]:
         args.append("".join(buf).strip())
         out.append(args)
     return out
+
+
+def m4_call_spans(text: str, macro: str) -> list[tuple[int, list[str]]]:
+    """(start offset, args) for each MACRO(...) call."""
+    starts = [m.start() for m in re.finditer(rf"(?<!\w){macro}\s*\(", text)]
+    return list(zip(starts, m4_calls(text, macro)))
+
+
+def conditional_ranges(text: str) -> list[tuple[int, int]]:
+    """Offsets covered by shell if/case blocks and AS_IF/AS_CASE arguments."""
+    ranges = []
+    stack = []
+    for m in re.finditer(r"(?m)(?:^|[;\s])(if|case|fi|esac)(?=[\s;])", text):
+        word = m[1]
+        if word in ("if", "case"):
+            stack.append((word, m.start(1)))
+        else:
+            want = "if" if word == "fi" else "case"
+            while stack:
+                opener, start = stack.pop()
+                if opener == want:
+                    ranges.append((start, m.end(1)))
+                    break
+    for macro in ("AS_IF", "AS_CASE"):
+        for m in re.finditer(rf"(?<!\w){macro}\s*\(", text):
+            depth, i = 1, m.end()
+            while i < len(text) and depth:
+                depth += text[i] == "("
+                depth -= text[i] == ")"
+                i += 1
+            ranges.append((m.end(), i))
+    return ranges
+
+
+def _in_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(a <= pos < b for a, b in ranges)
 
 
 def pkg_modules(spec: str) -> list[str]:
@@ -131,6 +168,32 @@ class AutotoolsDetector(Detector):
                         det.notes.append(f"optional/alternative: {', '.join(mods)}")
         if re.search(r"\bAM_GNU_GETTEXT\b|\bIT_PROG_INTLTOOL\b", text):
             brs.append("gettext")
+
+        # Library and header checks whose failure is fatal (AC_MSG_ERROR) and that
+        # run unconditionally. Checks inside if/case blocks are usually for other
+        # platforms or opt-in features; the build-log loop catches any that matter.
+        cond = conditional_ranges(text)
+
+        def fatal(args, idx):
+            return len(args) > idx and "AC_MSG_ERROR" in args[idx]
+
+        def words(arg):
+            return tuple(dict.fromkeys(x for x in arg.split()
+                                       if "$" not in x and x != "\\"))
+        wants = []
+        for pos, args in m4_call_spans(text, "AC_CHECK_LIB"):
+            if args and fatal(args, 3) and words(args[0]) and not _in_ranges(pos, cond):
+                wants.append(Want("lib", words(args[0])[:1], "configure.ac AC_CHECK_LIB"))
+        for pos, args in m4_call_spans(text, "AC_SEARCH_LIBS"):
+            if len(args) > 1 and fatal(args, 3) and words(args[1]) and \
+                    not _in_ranges(pos, cond):
+                wants.append(Want("lib", words(args[1]), "configure.ac AC_SEARCH_LIBS"))
+        for macro in ("AC_CHECK_HEADER", "AC_CHECK_HEADERS"):
+            for pos, args in m4_call_spans(text, macro):
+                if args and fatal(args, 2) and not _in_ranges(pos, cond):
+                    for h in words(args[0]):
+                        wants.append(Want("header", (h,), f"configure.ac {macro}"))
+        det.wants = list(dict.fromkeys(wants))
 
         for am in walk_files(tree, names={"Makefile.am"}):
             amt = read(am)

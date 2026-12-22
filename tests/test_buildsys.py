@@ -219,3 +219,95 @@ def test_cmake_hardcoded_lib_via_variable(tmp_path):
                                         "  set(INSTALL_LIB_DIR lib)\nendif()\n"})
     [det] = detect_build_systems(tmp_path)
     assert det.score == 70
+
+
+def test_library_and_header_wants(tmp_path):
+    from src2spec.resolve import Want
+    _write(tmp_path, {"configure.ac": """\
+AC_INIT([foo], [1.0])
+AC_PROG_CC
+AC_CHECK_LIB([m], [sin])
+AC_CHECK_LIB([curl], [curl_easy_init], [], [AC_MSG_ERROR([libcurl is required])])
+AC_SEARCH_LIBS([setupterm], [tinfo ncursesw ncurses], [], [AC_MSG_ERROR([no curses])])
+AC_CHECK_HEADERS([event2/event.h], [], [AC_MSG_ERROR([need libevent])])
+AC_CHECK_HEADERS([sys/foo.h])
+"""})
+    [det] = detect_build_systems(tmp_path)
+    assert det.wants == [
+        Want("lib", ("curl",), "configure.ac AC_CHECK_LIB"),
+        Want("lib", ("tinfo", "ncursesw", "ncurses"), "configure.ac AC_SEARCH_LIBS"),
+        Want("header", ("event2/event.h",), "configure.ac AC_CHECK_HEADERS"),
+    ]
+
+    meson = tmp_path / "m"
+    _write(meson, {"meson.build": "project('x', 'c')\ncc = meson.get_compiler('c')\n"
+                                  "m = cc.find_library('m', required: false)\n"
+                                  "z = cc.find_library('z')\n"
+                                  "cc.check_header('zstd.h', required: true)\n"})
+    [det] = detect_build_systems(meson)
+    assert det.wants == [Want("lib", ("z",), "meson find_library()"),
+                         Want("header", ("zstd.h",), "meson check_header()")]
+
+    cm = tmp_path / "c"
+    _write(cm, {"CMakeLists.txt": "project(x C)\n"
+                                  "find_library(UDEV_LIB NAMES udev libudev HINTS /opt)\n"
+                                  "find_path(UDEV_INC libudev.h)\n"})
+    [det] = detect_build_systems(cm)
+    assert det.wants == [Want("lib", ("udev",), "CMake find_library()"),
+                         Want("header", ("libudev.h",), "CMake find_path()")]
+
+
+def test_meson_feature_options(tmp_path):
+    from src2spec.detect.buildsys.meson import disable_arg, option_for_error
+    _write(tmp_path, {
+        "meson.build": "project('x', 'cpp')\ncompiler = meson.get_compiler('cpp')\n"
+                       "libsndio = compiler.find_library('sndio', required: get_option('sndio'))\n"
+                       "cava = dependency('cava', required: get_option('cava'))\n"
+                       "want_man = get_option('man-pages')\n"
+                       "scdoc = find_program('scdoc', required: want_man)\n"
+                       "x11 = dependency('x11', required: get_option('x11'))\n",
+        "meson_options.txt": "option('sndio', type: 'feature', value: 'auto')\n"
+                             "option('cava', type: 'feature')\n"
+                             "option('man-pages', type: 'feature')\n"
+                             "option('x11', type: 'boolean', value: true)\n"})
+    [det] = detect_build_systems(tmp_path)
+    assert det.extra["feature_options"] == {
+        "lib:sndio": "sndio", "pkgconfig(cava)": "cava",
+        "/usr/bin/scdoc": "man-pages", "pkgconfig(x11)": "x11"}
+    types = det.extra["option_types"]
+    assert disable_arg("sndio", types) == "-Dsndio=disabled"
+    assert disable_arg("x11", types) == "-Dx11=false"
+    ev = "meson.build:3:20: ERROR: C++ shared or static library 'sndio' not found"
+    assert option_for_error(tmp_path, ev) == "sndio"
+    ev = "meson.build:6:8: ERROR: Program 'scdoc' not found or not executable"
+    assert option_for_error(tmp_path, ev) == "man-pages"
+    det.extra["meson_args"] = ["-Dsndio=disabled", "-Dcava=disabled"]
+    assert "%meson -Dsndio=disabled -Dcava=disabled\n" in render(_ctx(det))
+
+
+def test_autotools_conditional_checks_skipped(tmp_path):
+    from src2spec.resolve import Want
+    _write(tmp_path, {"configure.ac": """\
+AC_INIT([foo], [1.0])
+AC_PROG_CC
+AC_CHECK_LIB([curl], [curl_easy_init], [], [AC_MSG_ERROR([need curl])])
+case "$host_os" in
+  freebsd*)
+    AC_SEARCH_LIBS([kvm_open], [kvm], [], [AC_MSG_ERROR([need kvm])])
+    ;;
+esac
+if test "x$enable_hwloc" = xyes; then
+  AC_CHECK_LIB([hwloc], [hwloc_init], [], [AC_MSG_ERROR([need hwloc])])
+fi
+AS_IF([test "x$with_cap" = xyes], [
+  AC_CHECK_LIB([cap], [cap_init], [], [AC_MSG_ERROR([need cap])])
+])
+AC_CHECK_HEADERS([a.h \\
+                  b.h], [], [AC_MSG_ERROR([missing])])
+"""})
+    [det] = detect_build_systems(tmp_path)
+    assert det.wants == [
+        Want("lib", ("curl",), "configure.ac AC_CHECK_LIB"),
+        Want("header", ("a.h",), "configure.ac AC_CHECK_HEADERS"),
+        Want("header", ("b.h",), "configure.ac AC_CHECK_HEADERS"),
+    ]

@@ -8,7 +8,7 @@ def test_new_from_local_archive(meson_tree, tmp_path):
     with tarfile.open(arc, "w:gz") as tf:
         tf.add(meson_tree, arcname="hello-1.2.3")
     out = tmp_path / "out"
-    rc = main(["new", str(arc), "-o", str(out), "-y", "--no-build",
+    rc = main(["new", str(arc), "-o", str(out), "-y", "--no-build", "--no-resolve",
                "--summary", "Friendly greeter", "--url", "https://example.org/hello"])
     assert rc == 0
     spec = (out / "hello.spec").read_text()
@@ -33,7 +33,7 @@ def test_new_from_local_archive(meson_tree, tmp_path):
 
 def test_new_no_autospec(meson_tree, tmp_path):
     out = tmp_path / "out"
-    rc = main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-autospec",
+    rc = main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve", "--no-autospec",
                "--summary", "Friendly greeter", "--url", "https://example.org/hello"])
     assert rc == 0
     spec = (out / "hello.spec").read_text()
@@ -44,8 +44,28 @@ def test_new_no_autospec(meson_tree, tmp_path):
 
 def test_refuses_existing_session(meson_tree, tmp_path):
     out = tmp_path / "out"
-    args = ["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--summary", "S",
+    args = ["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve", "--summary", "S",
             "--url", "https://e.org"]
     assert main(args) == 0
     assert main(args) == 1
     assert main(args + ["--force"]) == 0
+
+
+def test_name_agreement():
+    from src2spec.acquire import Acquired
+    from src2spec.cli import _check_name_agreement
+    from src2spec.state import Confidence, Facts
+
+    def pick(declared, repo):
+        facts = Facts()
+        facts.propose("name", declared, "build files", Confidence.MEDIUM)
+        acq = Acquired(kind="git", tree="", archive=None, project_url=None,
+                       source0=None, setup_dir=None, name_hint=repo)
+        _check_name_agreement(facts, acq)
+        return facts.value("name"), facts.get("name").confidence
+
+    assert pick("waybar", "Waybar") == ("waybar", Confidence.MEDIUM)
+    assert pick("YAML_CPP", "yaml-cpp")[0] == "yaml-cpp"
+    assert pick("yaml", "libyaml")[0] == "libyaml"
+    assert pick("cJSON", "cJSON")[0] == "cJSON"
+    assert pick("foo", "bar") == ("foo", Confidence.LOW)

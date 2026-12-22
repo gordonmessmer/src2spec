@@ -1,6 +1,6 @@
 {% extends "base.spec.j2" %}
 {% block build %}
-%meson
+%meson{{ (" " + bs.meson_args | join(" ")) if bs.meson_args else "" }}
 %meson_build
 {%- endblock %}
 {% block install %}

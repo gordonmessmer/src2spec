@@ -82,3 +82,27 @@ def test_remove_buildrequires(tmp_path):
                     "BuildRequires:  pkgconfig(tinfo)\n")
     assert remove_buildrequires(spec, ["pkgconfig(tinfow)"]) == ["pkgconfig(tinfow)"]
     assert spec.read_text() == "BuildRequires:  gcc\nBuildRequires:  pkgconfig(tinfo)\n"
+
+
+def test_add_buildrequires(tmp_path):
+    from src2spec.spec.edit import add_buildrequires, buildrequires
+    spec = tmp_path / "x.spec"
+    spec.write_text("Name: x\nSource0: x.tar.gz\n\nBuildRequires:  gcc\n\n%description\n")
+    assert add_buildrequires(spec, ["gcc", "byacc", "byacc"]) == ["byacc"]
+    assert spec.read_text() == ("Name: x\nSource0: x.tar.gz\n\nBuildRequires:  gcc\n"
+                                "BuildRequires:  byacc\n\n%description\n")
+    assert buildrequires(spec) == ["gcc", "byacc"]
+    spec.write_text("Name: x\nSource0: x.tar.gz\n\n%description\n")
+    add_buildrequires(spec, ["make"])
+    assert "Source0: x.tar.gz\nBuildRequires:  make\n" in spec.read_text()
+
+
+def test_add_meson_args(tmp_path):
+    from src2spec.spec.edit import add_meson_args
+    spec = tmp_path / "x.spec"
+    spec.write_text("%build\n%meson\n%meson_build\n")
+    assert add_meson_args(spec, ["-Dsndio=disabled"]) == ["-Dsndio=disabled"]
+    assert add_meson_args(spec, ["-Dsndio=disabled"]) == []
+    spec.write_text("%build\n%meson \\\n    -Da=b\n%meson_build\n")
+    add_meson_args(spec, ["-Dc=disabled"])
+    assert spec.read_text() == "%build\n%meson \\\n    -Da=b -Dc=disabled\n%meson_build\n"

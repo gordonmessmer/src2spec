@@ -23,6 +23,8 @@ class Detection:
     notes: list[str] = field(default_factory=list)
     # Detector-specific template inputs (exposed to templates as `bs`).
     extra: dict = field(default_factory=dict)
+    # Libraries/headers/programs to be mapped to packages by the resolver.
+    wants: list = field(default_factory=list)
 
 
 class Detector:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ...resolve import Want
 from . import Detection, Detector
 from .common import TOOLCHAIN_BR, read, walk_files
 
@@ -148,6 +149,11 @@ class CMakeDetector(Detector):
                         if name:
                             brs.append(f"pkgconfig({name})")
                     brs.append("pkgconfig")
+            for cmd, kind in (("find_library", "lib"), ("find_path", "header")):
+                for args in calls(text, cmd):
+                    names = _find_names(args)
+                    if names:
+                        det.wants.append(Want(kind, tuple(names), f"CMake {cmd}()"))
             if re.search(r"(?<!\w)(enable_testing|add_test)\s*\(", text, re.I) or \
                     re.search(r"include\s*\(\s*CTest\s*\)", text, re.I):
                 det.has_tests = True
@@ -201,3 +207,30 @@ def _keywords(args: list[str], keywords: set[str]) -> dict[str, list[str]]:
         elif current:
             out[current].append(a)
     return out
+
+
+_FIND_KEYWORDS = {"NAMES", "HINTS", "PATHS", "PATH_SUFFIXES", "DOC", "REQUIRED",
+                  "NO_DEFAULT_PATH", "NO_CACHE", "NAMES_PER_DIR", "ENV",
+                  "NO_SYSTEM_ENVIRONMENT_PATH", "NO_CMAKE_PATH", "NO_CMAKE_SYSTEM_PATH",
+                  "CMAKE_FIND_ROOT_PATH_BOTH", "ONLY_CMAKE_FIND_ROOT_PATH",
+                  "NO_CMAKE_FIND_ROOT_PATH", "NO_PACKAGE_ROOT_PATH", "REGISTRY_VIEW",
+                  "VALIDATOR"}
+
+
+def _find_names(args: list[str]) -> list[str]:
+    """Names from find_library/find_path: (VAR name) or (VAR NAMES a b ... HINTS ...)."""
+    if len(args) < 2:
+        return []
+    rest = args[1:]
+    if "NAMES" in rest:
+        rest = rest[rest.index("NAMES") + 1:]
+        out = []
+        for a in rest:
+            if a in _FIND_KEYWORDS:
+                break
+            out.append(a)
+    else:
+        out = rest[:1]
+    names = [n.removeprefix("lib") if not n.endswith((".h", ".hpp")) else n
+             for n in out if _literal(n) and n not in _FIND_KEYWORDS]
+    return list(dict.fromkeys(names))

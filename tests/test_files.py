@@ -134,3 +134,14 @@ def test_cmake_config_dir_collapsed():
     h = harvest(["/usr/lib64/cmake/cJSON/cJSONConfig.cmake",
                  "/usr/lib64/cmake/cJSON/cjson.cmake", "/usr/include/cjson/cJSON.h"], "cJSON")
     assert h.devel == ["%{_includedir}/cjson/", "%{_libdir}/cmake/%{name}/"]
+
+
+def test_many_man_pages_and_xdg_config():
+    paths = ["/usr/bin/waybar", "/usr/share/man/man5/waybar.5.gz",
+             "/etc/xdg/waybar/config.jsonc", "/etc/xdg/waybar/style.css"]
+    paths += [f"/usr/share/man/man5/waybar-{m}.5.gz" for m in ("cpu", "clock", "disk", "mpd")]
+    h = harvest(paths, "waybar")
+    assert h.main == ["%{_bindir}/%{name}",
+                      "%dir %{_sysconfdir}/xdg/%{name}",
+                      "%config(noreplace) %{_sysconfdir}/xdg/%{name}/*",
+                      "%{_mandir}/man5/%{name}*.5*"]

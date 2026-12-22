@@ -17,8 +17,11 @@ from .detect.buildsys import available_names, detect_build_systems
 from .files import harvest
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
-from .spec.edit import (apply_harvest, has_check, remove_buildrequires,
-                        remove_todo)
+from .logparse import analyze
+from .resolve import Resolver, resolve_want
+from .spec.edit import (add_buildrequires, add_meson_args, apply_harvest,
+                        buildrequires,
+                        has_check, remove_buildrequires, remove_todo)
 from .spec.render import SpecContext, default_packager, render
 from .state import Confidence as C
 from .state import STATE_DIR, Session
@@ -96,10 +99,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _add_build_args(group) -> None:
+    group.add_argument("--no-resolve", action="store_true",
+                       help="don't query the Rawhide repository to check or find "
+                            "BuildRequires")
     group.add_argument("--mock-root", default=DEFAULT_ROOT,
                        help=f"mock configuration (default: {DEFAULT_ROOT})")
-    group.add_argument("--max-iterations", type=int, default=4,
-                       help="maximum mock builds while harvesting files (default: 4)")
+    group.add_argument("--max-iterations", type=int, default=8,
+                       help="maximum mock builds before giving up (default: 8)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -201,6 +207,8 @@ def cmd_new(args: argparse.Namespace) -> int:
     # 4. Render
     for note in det.notes:
         log(f"  note: {note}")
+    resolver = Resolver(available=False if args.no_resolve else None)
+    _resolve_buildrequires(det, resolver)
     ctx = _make_context(session, acq, det, tree)
     spec_path = outdir / f"{facts.value('name')}.spec"
     spec_path.write_text(render(ctx))
@@ -216,7 +224,7 @@ def cmd_new(args: argparse.Namespace) -> int:
         log(f"Later: src2spec build {outdir}")
         return 0
     return run_build(session, prompter, root=args.mock_root,
-                     max_iterations=args.max_iterations)
+                     max_iterations=args.max_iterations, no_resolve=args.no_resolve)
 
 
 def cmd_build(args: argparse.Namespace) -> int:
@@ -227,7 +235,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     session = Session.load(outdir)
     prompter = Prompter(interactive=not args.non_interactive)
     return run_build(session, prompter, root=args.mock_root,
-                     max_iterations=args.max_iterations)
+                     max_iterations=args.max_iterations, no_resolve=args.no_resolve)
 
 
 def _next_resultdir(session: Session) -> Path:
@@ -245,13 +253,15 @@ def _record(session: Session, result, nocheck: bool) -> None:
 
 
 def run_build(session: Session, prompter: Prompter, *, root: str,
-              max_iterations: int) -> int:
+              max_iterations: int, no_resolve: bool = False) -> int:
     """Build with --nocheck, harvesting unpackaged files until the build succeeds;
     then build again with %check if the spec has one."""
     spec = session.outdir / session.data["spec"]
     name = session.facts.value("name")
     runner = MockRunner(root=root, log=log)
     runner.check_available()
+    resolver = Resolver(available=False if no_resolve else None)
+    tried: list[str] = session.data.setdefault("tried_buildrequires", [])
 
     for attempt in range(1, max_iterations + 1):
         result = runner.build(spec, session.sources_dir, _next_resultdir(session),
@@ -295,6 +305,10 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
         log(f"\nBuild failed (attempt {attempt}). Last lines of the log:\n")
         log(result.log_tail())
         log(f"\nFull logs: {result.resultdir}")
+        if _suggest_from_log(result, spec, Path(session.data["acquired"]["tree"]),
+                             resolver, prompter, tried):
+            session.save()
+            continue
         return 1
     else:
         log(f"Giving up after {max_iterations} builds; see {result.resultdir}")
@@ -314,6 +328,64 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
     return _report_success(result)
 
 
+def _suggest_from_log(result, spec: Path, tree: Path, resolver: Resolver,
+                      prompter: Prompter, tried: list[str]) -> bool:
+    """Offer BuildRequires for missing dependencies found in the log; True if added."""
+    text = result.build_log.read_text(errors="replace") if result.build_log.is_file() else ""
+    existing = set(buildrequires(spec))
+    proposals: list[tuple[str, str]] = []
+    unavailable: list[tuple[str, str]] = []
+    for finding in analyze(text):
+        br, why = resolve_want(finding.want, resolver)
+        if br and br not in existing and br not in tried and \
+                br not in (p[0] for p in proposals):
+            proposals.append((br, finding.evidence))
+        elif not br and "toolchain" not in why:
+            unavailable.append((" or ".join(finding.want.names), finding.evidence))
+    if not proposals and unavailable and _disable_from_log(spec, tree, unavailable,
+                                                            prompter, tried):
+        return True
+    if not proposals:
+        for name, evidence in unavailable:
+            log(f"\nMissing dependency {name} is not available in Fedora Rawhide")
+            log(f"    from: {evidence[:100]}")
+        if unavailable:
+            log("It needs to be packaged first, disabled with a build option, or "
+                "patched out.")
+        return False
+    log("\nThe log suggests missing build dependencies:")
+    for br, evidence in proposals:
+        log(f"  BuildRequires: {br}")
+        log(f"      from: {evidence[:100]}")
+    if not prompter.yes_no("Add them to the spec and rebuild?", default=True):
+        return False
+    added = add_buildrequires(spec, [br for br, _ in proposals])
+    tried.extend(added)
+    return bool(added)
+
+
+def _disable_from_log(spec: Path, tree: Path, unavailable: list[tuple[str, str]],
+                      prompter: Prompter, tried: list[str]) -> bool:
+    """For Meson errors on unavailable dependencies, offer to disable the option."""
+    from .detect.buildsys.meson import disable_arg, option_for_error, option_types
+    types = option_types(tree)
+    for name, evidence in unavailable:
+        opt = option_for_error(tree, evidence)
+        if not opt:
+            continue
+        arg = disable_arg(opt, types)
+        if arg in tried:
+            continue
+        log(f"\n{name} is not available in Fedora Rawhide; it is controlled by the "
+            f"Meson option {opt!r}.")
+        log(f"    from: {evidence[:100]}")
+        if prompter.yes_no(f"Add {arg} to %meson and rebuild?", default=True):
+            if add_meson_args(spec, [arg]):
+                tried.append(arg)
+                return True
+    return False
+
+
 def _describe_harvest(h) -> list[str]:
     lines = [f"%install: {ln}" for ln in h.install_extra]
     lines += [f"%install: %find_lang {d}" for d in h.lang_domains]
@@ -328,6 +400,56 @@ def _report_success(result) -> int:
         if rpm:
             log(f"  {rpm}")
     return 0
+
+
+# BuildRequires that always exist; not worth a repository query.
+_KNOWN_BRS = {"gcc", "gcc-c++", "make", "meson", "cmake", "autoconf", "automake",
+              "libtool", "pkgconfig", "python3-devel", "byacc", "flex", "gettext"}
+
+
+def _resolve_buildrequires(det, resolver: Resolver) -> None:
+    """Map wanted libraries/headers to packages and drop BRs that don't exist."""
+    if not resolver.check_available():
+        if det.wants:
+            log("  note: repository queries unavailable; library/header checks were "
+                "not mapped to packages")
+        return
+    log("Checking BuildRequires against the Rawhide repository...")
+    options = det.extra.get("feature_options", {})
+    for want in det.wants:
+        br, why = resolve_want(want, resolver)
+        if br and br not in det.buildrequires:
+            det.buildrequires.append(br)
+            log(f"  + {br}  ({want.origin}: {why})")
+        elif not br and "toolchain" not in why:
+            opt = options.get(f"{want.kind}:{want.names[0]}")
+            if opt and _disable_option(det, opt):
+                log(f"  - {want.origin} {want.names[0]}: {why}; disabling option {opt!r}")
+            else:
+                log(f"  ? {want.origin} {' or '.join(want.names)}: {why}")
+    kept = []
+    for br in det.buildrequires:
+        if br in _KNOWN_BRS or resolver.exists(br) is not False:
+            kept.append(br)
+            continue
+        opt = options.get(br)
+        if opt and _disable_option(det, opt):
+            log(f"  - {br}  (not in Rawhide; disabling option {opt!r})")
+        else:
+            log(f"  - {br}  (nothing in Rawhide provides it)")
+    det.buildrequires = kept
+
+
+def _disable_option(det, option: str) -> bool:
+    """Add a -D<option>=disabled argument for Meson builds; True if added."""
+    if det.name != "meson":
+        return False
+    from .detect.buildsys.meson import disable_arg
+    arg = disable_arg(option, det.extra.get("option_types", {}))
+    args = det.extra.setdefault("meson_args", [])
+    if arg not in args:
+        args.append(arg)
+    return True
 
 
 def _confirm_python_layout(facts, prompter: Prompter, det) -> None:
@@ -368,7 +490,16 @@ def _check_name_agreement(facts, acq: Acquired) -> None:
         return
     def norm(n: str) -> str:
         return re.sub(r"[-_.]+", "-", n).lower()
-    if norm(hint) in (norm(f.value), "lib" + norm(f.value)):
+    if norm(hint) == norm(f.value):
+        # Same name modulo case/punctuation: prefer the Fedora-style spelling
+        # (lowercase, dashes); on a tie keep the declared one.
+        def style(n: str) -> int:
+            return 2 * (n == n.lower()) + ("_" not in n)
+        if style(hint) > style(f.value):
+            facts.replace("name", hint, f"source location (build files say {f.value!r})",
+                          C.MEDIUM)
+        return
+    if norm(hint) == "lib" + norm(f.value):
         facts.replace("name", hint, f"source location (build files say {f.value!r})",
                       C.MEDIUM)
     elif hint.lower() != f.value.lower():

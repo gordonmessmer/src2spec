@@ -19,6 +19,11 @@ language registry, guided by mock and fedora-review.
   static (text/TOML/AST parsing). Anything dynamic runs in the mock chroot.
   Archives are extracted with path-traversal protection into a dedicated
   directory.
+- **Scope:** don't duplicate existing registry-based generators (pyp2spec,
+  rust2rpm, go2rpm/go-vendor-tools, cpanspec, gem2rpm, R2spec). Focus on projects
+  that have no such tooling (C/C++ with Meson, CMake, Autotools, Make, and
+  similar). The Python detector from M2 stays but gets no further investment;
+  registry projects are covered by detecting them and handing off (M6).
 - **State:** each session lives in an output directory with
   `.src2spec/state.json`, so stages can be resumed.
 
@@ -78,33 +83,33 @@ src2spec/
 | **M0** ✅ | CLI, state model, acquisition, metadata, Meson template, rendering | Plausible spec for a simple Meson project (no mock) |
 | **M1** ✅ | mock runner, file-list harvest, path macroization, basic `-devel` split and `%find_lang`, `specfile`-based edits | Simple C project -> spec that builds in mock with correct `%files` |
 | **M2** ✅ | CMake, Autotools, Makefile, Python detectors; license validation | Golden-spec tests on ~10 real projects |
-| **M3** | BR inference + failure-log loop | 5+-dependency project from URL to successful build interactively |
+| **M3** ✅ | BR inference + failure-log loop | 5+-dependency project from URL to successful build interactively |
 | **M4** | `-doc`/`-static`/header-only/plugin splits, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
 | **M5** | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
 | **M6** | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
-| **M7** | Rust/Go apps outside registries (vendoring, license aggregation), Perl, qmake | |
+| **M7** | Other non-registry build systems: qmake, SCons, waf, Zig, plain scripts, header-only libraries | |
 | **M8** | Non-interactive/CI polish, EPEL targets, package src2spec itself, docs | |
 
 ## Backlog from real-project runs
 
 Found by `tests/integration/run-projects.sh`; fixed items are covered by unit tests.
 
-- M3: map `AC_CHECK_LIB`/`AC_SEARCH_LIBS`/`AC_CHECK_HEADERS` and CMake `find_library`/
-  `find_path` to packages via `dnf repoquery --whatprovides`.
-- M3: parse common configure/CMake/Meson/compiler failures in build.log into BR
-  suggestions.
 - M4: `%check` failures caused by missing tools (click's pager tests need `less`):
   offer a BuildRequires or a targeted `-k 'not ...'` / `--exclude-regex` skip with a
   justification comment.
 - M4: libraries installed to /usr/lib by build systems that ignore libdir: suggest
   the right configure/CMake option instead of only warning.
 - M5: rpmlint spelling false positives in descriptions (e.g. Wayland jargon).
-- M3: alternative dependency chains (tmux's configure tries tinfow, tinfo, ncursesw,
-  ncurses; jemalloc and utf8proc are opt-in) currently all become BuildRequires;
-  unresolvable ones are dropped by the build loop, but the rest should be pruned to
-  what configure actually uses (compare config.log / root.log).
-- M3: map CMake projects that hard-code `lib` via `set(INSTALL_LIB_DIR lib)` to
+- Autotools/CMake equivalent of Meson feature disabling: map unavailable
+  dependencies to `--without-foo`/`--disable-foo` (AC_ARG_WITH/AC_ARG_ENABLE) or
+  `-DWITH_FOO=OFF` (option()).
+- Prune BuildRequires that configure probed but didn't use (tmux's ncurses
+  alternatives) by comparing config.log / root.log after a successful build.
+- CMake projects that hard-code `lib` via `set(INSTALL_LIB_DIR lib)`: pass
   `-DINSTALL_LIB_DIR=%{_libdir}`-style arguments instead of only lowering the score.
+- M4: systemd user units (Waybar) need `%systemd_user_post`/`_preun` scriptlets.
+- Projects that need dependencies Fedora has retired (the_silver_searcher needs
+  pcre1) can only be reported, not fixed.
 
 ## Testing
 

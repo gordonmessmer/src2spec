@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ...resolve import Want
 from . import Detection, Detector
 
 # dependency() names that are not pkg-config modules.
@@ -61,6 +62,11 @@ def _call_args(text: str, func: str) -> list[str]:
     return results
 
 
+def _method_args(text: str, method: str) -> list[str]:
+    """Argument text of every `<obj>.method(...)` call."""
+    return _call_args(text.replace(f".{method}(", f" __m_{method}("), f"__m_{method}")
+
+
 def _split_args(args: str) -> tuple[list[str], dict[str, str]]:
     """Split meson call args into positional and keyword (raw text) parts."""
     parts, depth, in_str, buf = [], 0, False, []
@@ -109,6 +115,69 @@ def _first_program(raw: str) -> str | None:
     return _literal(raw.rstrip("]"))
 
 
+_GET_OPTION_RE = re.compile(r"get_option\s*\(\s*'([^']+)'\s*\)")
+
+
+def option_types(tree: Path) -> dict[str, str]:
+    """option name -> type, from meson.options / meson_options.txt."""
+    types = {}
+    for fname in ("meson.options", "meson_options.txt"):
+        f = tree / fname
+        if f.is_file():
+            text = _strip_comments(f.read_text(errors="replace"))
+            for args in _call_args(text, "option"):
+                pos, kw = _split_args(args)
+                name = _literal(pos[0]) if pos else None
+                if name:
+                    types[name] = _literal(kw.get("type")) or "string"
+    return types
+
+
+def _option_vars(text: str) -> dict[str, str]:
+    """Variables assigned from get_option(): `foo = get_option('bar')`."""
+    return {m[1]: m[2] for m in re.finditer(
+        r"(?m)^\s*(\w+)\s*=\s*get_option\s*\(\s*'([^']+)'\s*\)", text)}
+
+
+def feature_option(required: str | None, option_vars: dict[str, str]) -> str | None:
+    """The option controlling a `required:` argument, if any."""
+    if not required:
+        return None
+    m = _GET_OPTION_RE.search(required)
+    if m:
+        return m[1]
+    ident = re.match(r"^\s*(\w+)\b", required)
+    return option_vars.get(ident[1]) if ident else None
+
+
+def disable_arg(option: str, types: dict[str, str]) -> str:
+    """-Dfoo=disabled for feature options, -Dfoo=false for booleans."""
+    return f"-D{option}=false" if types.get(option) == "boolean" else f"-D{option}=disabled"
+
+
+def option_for_error(tree: Path, evidence: str) -> str | None:
+    """From 'src/meson.build:110:20: ERROR: ...' find the option gating that statement."""
+    m = re.search(r"([\w./-]*meson\.build):(\d+):\d+: ERROR", evidence)
+    if not m:
+        return None
+    f = tree / m[1]
+    if not f.is_file():
+        return None
+    text = f.read_text(errors="replace")
+    lines = text.splitlines()
+    # The statement starting at the reported line, up to its balanced ')'.
+    stmt, depth = "", 0
+    for ln in lines[int(m[2]) - 1:int(m[2]) + 20]:
+        stmt += ln + "\n"
+        depth += ln.count("(") - ln.count(")")
+        if depth <= 0 and "(" in stmt:
+            break
+    req = re.search(r"required\s*:\s*([^,\n]+)", stmt)
+    if not req:
+        return None
+    return feature_option(req[1], _option_vars(text))
+
+
 class MesonDetector(Detector):
     name = "meson"
 
@@ -145,6 +214,10 @@ class MesonDetector(Detector):
                     languages += _strings(p)
 
         brs: list[str] = ["meson"]
+        options: dict[str, str] = {}   # BR or want key -> controlling option
+        det.extra["option_types"] = option_types(tree)
+        det.extra["feature_options"] = options
+        det.extra["meson_args"] = []
         for lang in dict.fromkeys(languages):
             br = _LANG_BR.get(lang.lower())
             if br:
@@ -157,6 +230,7 @@ class MesonDetector(Detector):
             for lang in languages)
 
         for text in texts.values():
+            ovars = _option_vars(text)
             for args in _call_args(text, "dependency"):
                 pos, kw = _split_args(args)
                 if not pos:
@@ -174,6 +248,8 @@ class MesonDetector(Detector):
                     br = f"pkgconfig({dep})"
                 if optional:
                     det.notes.append(f"optional dependency {dep} -> {br}")
+                if (opt := feature_option(kw.get("required"), ovars)):
+                    options.setdefault(br, opt)
                 brs.append(br)
             for args in _call_args(text, "find_program"):
                 pos, kw = _split_args(args)
@@ -188,9 +264,23 @@ class MesonDetector(Detector):
                 first = _first_program(pos[0]) if pos else None
                 if first and "/" not in first and first not in _SKIP_PROGRAMS:
                     brs.append(f"/usr/bin/{first}")
+                    if (opt := feature_option(kw.get("required"), ovars)):
+                        options.setdefault(f"/usr/bin/{first}", opt)
                     if req != "true":
                         det.notes.append(f"program {first} is optional upstream "
                                          f"(required: {req}) but enabled by %meson")
+            for args in _method_args(text, "find_library"):
+                pos, kw = _split_args(args)
+                lib = _literal(pos[0]) if pos else None
+                if lib and kw.get("required", "true").strip() != "false":
+                    det.wants.append(Want("lib", (lib,), "meson find_library()"))
+                    if (opt := feature_option(kw.get("required"), ovars)):
+                        options.setdefault(f"lib:{lib}", opt)
+            for args in _method_args(text, "check_header"):
+                pos, kw = _split_args(args)
+                hdr = _literal(pos[0]) if pos else None
+                if hdr and kw.get("required", "false").strip() != "false":
+                    det.wants.append(Want("header", (hdr,), "meson check_header()"))
             if _call_args(text, "test") or _call_args(text, "benchmark"):
                 det.has_tests = True
             if re.search(r"\bimport\s*\(\s*'gnome'\s*\)", text):
