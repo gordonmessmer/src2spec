@@ -21,12 +21,15 @@ BuildArch:      noarch
 BuildRequires:  {{ br }}
 {% endfor %}
 
+{% block description %}
 %description
 {{ description }}
+{% endblock %}
 
 
 %prep
 %autosetup -p1{{ setup_args }}
+{% block generate_buildrequires %}{% endblock %}
 
 
 %build
@@ -43,10 +46,12 @@ BuildRequires:  {{ br }}
 
 {% endif %}
 
-%files
+{{ files_header }}
+{% if license_in_files %}
 {% for f in license_files %}
 %license {{ f }}
 {% endfor %}
+{% endif %}
 {% if doc_files %}
 %doc {{ doc_files | join(" ") }}
 {% endif %}

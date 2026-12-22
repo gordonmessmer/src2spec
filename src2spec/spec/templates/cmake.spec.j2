@@ -1,0 +1,11 @@
+{% extends "base.spec.j2" %}
+{% block build %}
+%cmake{{ (" " + bs.cmake_args | join(" ")) if bs.cmake_args else "" }}
+%cmake_build
+{%- endblock %}
+{% block install %}
+%cmake_install
+{%- endblock %}
+{% block check %}
+%ctest
+{%- endblock %}

@@ -21,6 +21,8 @@ class Detection:
     # Metadata the build files declare: name/version/license/url...
     metadata: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    # Detector-specific template inputs (exposed to templates as `bs`).
+    extra: dict = field(default_factory=dict)
 
 
 class Detector:
@@ -31,8 +33,13 @@ class Detector:
 
 
 def all_detectors() -> list[Detector]:
+    from .autotools import AutotoolsDetector
+    from .cmake import CMakeDetector
+    from .make import MakeDetector
     from .meson import MesonDetector
-    return [MesonDetector()]
+    from .python import PythonDetector
+    return [PythonDetector(), MesonDetector(), CMakeDetector(), AutotoolsDetector(),
+            MakeDetector()]
 
 
 def detect_build_systems(tree: Path) -> list[Detection]:

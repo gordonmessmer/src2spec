@@ -1,0 +1,14 @@
+{% extends "base.spec.j2" %}
+{% block build %}
+{% if bs.autoreconf %}
+autoreconf -fiv
+{% endif %}
+%configure{{ " --disable-static" if bs.libtool else "" }}
+%make_build
+{%- endblock %}
+{% block install %}
+%make_install
+{%- endblock %}
+{% block check %}
+%make_build check
+{%- endblock %}

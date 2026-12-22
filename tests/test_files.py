@@ -88,6 +88,13 @@ def test_harvest_library():
     assert "rm %{buildroot}%{_libdir}/libhello.a" in h.install_extra
 
 
+def test_unversioned_so_with_different_stem_goes_to_devel():
+    h = harvest(["/usr/lib64/libyaml-0.so.2.0.9", "/usr/lib64/libyaml-0.so.2",
+                 "/usr/lib64/libyaml.so"], "libyaml")
+    assert h.main == ["%{_libdir}/libyaml-0.so.2{,.*}"]
+    assert h.devel == ["%{_libdir}/%{name}.so"]
+
+
 def test_unversioned_so_without_soname_stays_in_main():
     h = harvest(["/usr/lib64/libplugin.so"], "hello")
     assert h.main == ["%{_libdir}/libplugin.so"] and not h.devel
@@ -115,3 +122,15 @@ def test_debug_files_ignored():
                  "/usr/lib/debug/.build-id/ab/cdef",
                  "/usr/src/debug/hello-1.0/hello.c"], "hello")
     assert h.main == ["%{_bindir}/%{name}"]
+
+
+def test_misplaced_library_and_cmake_config():
+    h = harvest(["/usr/lib/libyaml.so.0.2.5", "/usr/cmake/yamlConfig.cmake"], "libyaml")
+    assert any("/usr/lib/libyaml.so.0.2.5" in n for n in h.notes)
+    assert h.devel == ["%{_prefix}/cmake/yamlConfig.cmake"]
+
+
+def test_cmake_config_dir_collapsed():
+    h = harvest(["/usr/lib64/cmake/cJSON/cJSONConfig.cmake",
+                 "/usr/lib64/cmake/cJSON/cjson.cmake", "/usr/include/cjson/cJSON.h"], "cJSON")
+    assert h.devel == ["%{_includedir}/cjson/", "%{_libdir}/cmake/%{name}/"]

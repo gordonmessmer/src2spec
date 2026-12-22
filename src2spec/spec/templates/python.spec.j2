@@ -1,0 +1,42 @@
+{% extends "base.spec.j2" %}
+{% block description %}
+{% if bs.library %}
+%global _description %{expand:
+{{ description }}}
+
+%description %_description
+
+%package -n {{ bs.binary }}
+Summary:        %{summary}
+
+%description -n {{ bs.binary }} %_description
+{% else %}
+%description
+{{ description }}
+{% endif %}
+{% endblock %}
+{% block generate_buildrequires %}
+
+
+%generate_buildrequires
+{% if bs.scm_version %}
+export SETUPTOOLS_SCM_PRETEND_VERSION=%{version}
+{% endif %}
+%pyproject_buildrequires{{ (" " + bs.br_flags) if bs.br_flags else "" }}
+{% endblock %}
+{% block build %}
+{% if bs.scm_version %}
+export SETUPTOOLS_SCM_PRETEND_VERSION=%{version}
+{% endif %}
+%pyproject_wheel
+{%- endblock %}
+{% block install %}
+%pyproject_install
+%pyproject_save_files {{ "-l " if license_files else "" }}{{ bs.save_names }}
+{%- endblock %}
+{% block check %}
+%pyproject_check_import
+{% if bs.pytest %}
+%pytest
+{% endif %}
+{%- endblock %}

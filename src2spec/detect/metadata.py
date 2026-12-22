@@ -25,6 +25,8 @@ def gather(tree: Path, facts: Facts, detections: list[Detection]) -> None:
         facts.propose("name", md.get("name"), src, M)
         facts.propose("version", md.get("version"), src, H)
         facts.propose("license", md.get("license"), src, M)
+        facts.propose("summary", md.get("summary"), src, M)
+        facts.propose("url", md.get("url"), src, M)
     _from_pyproject(tree, facts)
     _from_cargo(tree, facts)
     _from_package_json(tree, facts)
@@ -153,26 +155,69 @@ def _from_readme(tree: Path, facts: Facts) -> None:
         text = p.read_text(errors="replace")
     except OSError:
         return
-    para = _first_paragraph(text)
+    tagline = _heading_tagline(text)
+    if tagline:
+        facts.propose("summary", tagline, f"{p.name} title", L)
+    para = _first_paragraph(text, facts.value("name"))
     if para:
         facts.propose("description", para, p.name, L)
         first_sentence = re.split(r"(?<=[.!?])\s", para, maxsplit=1)[0]
         facts.propose("summary", first_sentence, p.name, L)
 
 
-def _first_paragraph(text: str) -> str | None:
-    """First prose paragraph of a Markdown/RST README, skipping headings/badges."""
+def _first_paragraph(text: str, name: str | None = None) -> str | None:
+    """First prose paragraph of a Markdown/RST README, skipping headings/badges.
+
+    Prefers the first paragraph that mentions the project name, since
+    build instructions often come before the actual description.
+    """
+    candidates = list(_prose_paragraphs(text))
+    if name:
+        key = name.lower().removeprefix("lib")
+        # Best: "<Name> is ..."; next: any paragraph mentioning the project.
+        for para in candidates:
+            first = para.split(None, 1)[0].lower().strip(",:()") if para else ""
+            if key and first.removeprefix("lib") == key:
+                return para
+        for para in candidates:
+            if key and key in para.lower():
+                return para
+    return candidates[0] if candidates else None
+
+
+def _prose_paragraphs(text: str):
     paras = re.split(r"\n\s*\n", text)
     for para in paras:
         lines = [ln for ln in para.strip().splitlines()
                  if not re.match(r"^\s*(#|=+$|-+$|\*+$|\[!\[|!\[|<|\.\.|```|\|)", ln)]
+        if any(re.match(r"^(\s{4,}|\t|\$ |>>> |% )", ln) for ln in lines):
+            continue   # code block or shell session
+        if re.search(r"\b(released under|licen[cs]ed under|see the file|copyright)\b",
+                     " ".join(lines), re.I):
+            continue   # licensing boilerplate
         prose = " ".join(ln.strip() for ln in lines).strip()
         prose = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", prose)   # md links
         prose = re.sub(r"`([^`]+)`", r"\1", prose)                # code spans
         prose = re.sub(r"\*{1,2}([^*]+)\*{1,2}", r"\1", prose)     # *em*, **strong**
         prose = re.sub(r"(?<!\w)_{1,2}([^_]+)_{1,2}(?!\w)", r"\1", prose)  # _em_
-        if len(prose) >= 20 and not prose.endswith(":"):
-            return prose
+        words = re.findall(r"[A-Za-z]{2,}", prose)
+        if len(prose) >= 20 and len(words) >= 4 and not prose.endswith(":"):
+            yield prose
+
+
+def _heading_tagline(text: str) -> str | None:
+    """'# LibYAML - A C library for parsing YAML' -> 'A C library for parsing YAML'"""
+    for line in text.splitlines()[:15]:
+        m = re.match(r"^\s*(?:#{1,2}\s*)?[\w.+-]+\s+[-–—:]\s+(.{10,})$", line.strip())
+        if m and line.lstrip().startswith("#"):
+            return m[1].strip()
+    # Setext heading: "Title - tagline" followed by ==== underline
+    lines = text.splitlines()
+    for a, b in zip(lines[:15], lines[1:16]):
+        if re.match(r"^=+$", b.strip()):
+            m = re.match(r"^[\w.+-]+\s+[-–—:]\s+(.{10,})$", a.strip())
+            if m:
+                return m[1].strip()
     return None
 
 
@@ -190,5 +235,17 @@ def tidy_summary(summary: str, name: str | None = None) -> tuple[str, list[str]]
     if s and s[0].islower() and not (name and first.lower() == name.lower()):
         s = s[0].upper() + s[1:]
     if len(s) > 80:
+        s = _shorten(s)
+    if len(s) > 80:
         warnings.append(f"summary is {len(s)} characters; keep it under 80")
     return s, warnings
+
+
+def _shorten(s: str) -> str:
+    """Cut an over-long summary at the first clause boundary that leaves 2+ words."""
+    for sep in (": ", " - ", " – ", "; ", ", which ", " which ", " with ", " that ",
+                ", "):
+        head = s.split(sep, 1)[0].strip()
+        if head != s and len(head.split()) >= 2 and len(head) <= 80:
+            return head
+    return s

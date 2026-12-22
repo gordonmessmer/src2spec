@@ -64,3 +64,21 @@ def test_apply_harvest(tmp_path):
     assert text2.count("%{_bindir}/%{name}\n") == 1
     assert "%{_bindir}/other\n" in text2
     assert text2.count("%find_lang") == 1
+
+
+def test_remove_todo(tmp_path):
+    from src2spec.spec.edit import remove_todo
+    spec = tmp_path / "hello.spec"
+    spec.write_text(SPEC)
+    assert remove_todo(spec)
+    assert "TODO" not in spec.read_text() and "%license LICENSE\n\n%changelog" in spec.read_text()
+    assert not remove_todo(spec)
+
+
+def test_remove_buildrequires(tmp_path):
+    from src2spec.spec.edit import remove_buildrequires
+    spec = tmp_path / "x.spec"
+    spec.write_text("BuildRequires:  gcc\nBuildRequires:  pkgconfig(tinfow)\n"
+                    "BuildRequires:  pkgconfig(tinfo)\n")
+    assert remove_buildrequires(spec, ["pkgconfig(tinfow)"]) == ["pkgconfig(tinfow)"]
+    assert spec.read_text() == "BuildRequires:  gcc\nBuildRequires:  pkgconfig(tinfo)\n"

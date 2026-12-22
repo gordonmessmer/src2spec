@@ -92,3 +92,44 @@ def test_tidy_summary_variants():
     assert t("swaybg - wallpaper tool for Wayland", "swaybg")[0] == "Wallpaper tool for Wayland"
     assert t("inih bindings for Lua", "inih")[0] == "inih bindings for Lua"
     assert t("Isolated thing", "is")[0] == "Isolated thing"
+
+
+def test_readme_skips_code_and_uses_tagline(tmp_path):
+    (tmp_path / "ReadMe.md").write_text(
+        "## LibYAML - A C library for parsing and emitting YAML.\n\n"
+        "To build:\n\n    $ ./configure\n    $ make\n\n"
+        "$ ./configure\n$ make\n\n"
+        "LibYAML is a YAML parser and emitter library written in C.\n")
+    facts = Facts()
+    metadata._from_readme(tmp_path, facts)
+    assert facts.value("summary") == "A C library for parsing and emitting YAML."
+    assert facts.value("description") == \
+        "LibYAML is a YAML parser and emitter library written in C."
+
+
+def test_readme_prefers_paragraph_naming_project(tmp_path):
+    (tmp_path / "README.md").write_text(
+        "If you checked the source code from the Git repository, run\n\n"
+        "For more information, check the LibYAML homepage.\n\n"
+        "LibYAML is a YAML parser and emitter library written in C.\n")
+    facts = Facts()
+    facts.propose("name", "yaml", "cmake", Confidence.MEDIUM)
+    metadata._from_readme(tmp_path, facts)
+    assert facts.value("description").startswith("LibYAML is")
+
+
+def test_long_summary_shortened():
+    t = metadata.tidy_summary
+    assert t("tmux is a terminal multiplexer: it enables a number of terminals to be "
+             "created, accessed, and controlled from a single screen.", "tmux") == \
+        ("Terminal multiplexer", [])
+    assert t("fzy is a fast, simple fuzzy text selector for the terminal with an "
+             "advanced scoring algorithm.", "fzy")[0] == \
+        "Fast, simple fuzzy text selector for the terminal"
+
+
+def test_license_paragraph_skipped():
+    assert metadata._first_paragraph(
+        "LibYAML is released under the MIT license. See the file License.\n\n"
+        "LibYAML is a YAML 1.1 parser and emitter written in C.\n", "libyaml") == \
+        "LibYAML is a YAML 1.1 parser and emitter written in C."

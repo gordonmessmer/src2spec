@@ -39,7 +39,8 @@ PATH_MACROS: list[tuple[str, str]] = [
 
 # Directories under which a package-named subdirectory is owned wholesale.
 COLLAPSIBLE_PARENTS = ["/usr/share", "/usr/lib64", "/usr/lib", "/usr/libexec",
-                       "/usr/include", "/etc", "/usr/share/doc", "/var/lib"]
+                       "/usr/include", "/etc", "/usr/share/doc", "/var/lib",
+                       "/usr/lib64/cmake", "/usr/lib/cmake", "/usr/share/cmake"]
 
 # Shared directories that must never be owned by a leaf package.
 SHARED_DIRS = {
@@ -100,17 +101,19 @@ def _is_devel(path: str, solib_stems: set[str]) -> bool:
         return True
     if p.suffix == ".pc" and p.parent.name == "pkgconfig":
         return True
-    if re.match(r"^/usr/(lib64|share)/cmake/", path):
+    if re.match(r"^/usr/(lib64/|lib/|share/|)cmake/", path):
         return True
     if path.startswith(("/usr/share/aclocal/", "/usr/share/gir-1.0/",
                         "/usr/share/vala/vapi/")):
         return True
     if re.match(r"^/usr/share/man/man3/", path):
         return True
-    # Unversioned .so symlink in libdir, but only when a versioned library exists
-    # (otherwise it is a plugin or private library and belongs in main).
+    # Unversioned .so symlink in libdir, but only when the package also installs
+    # versioned libraries there (otherwise it is a plugin or private library and
+    # belongs in main). The symlink's target can have a different stem
+    # (libyaml.so -> libyaml-0.so.2), so any versioned library counts.
     if p.parent == PurePosixPath("/usr/lib64") and p.suffix == ".so":
-        return p.name in solib_stems
+        return bool(solib_stems)
     return False
 
 
@@ -185,6 +188,9 @@ def harvest(paths: list[str], name: str) -> Harvest:
             if m["domain"] not in h.lang_domains:
                 h.lang_domains.append(m["domain"])
             continue
+        if re.match(r"^/usr/lib/[^/]+\.so(\.|$)", path):
+            h.notes.append(f"{path} is installed in /usr/lib; on x86_64 libraries belong in "
+                           "%{_libdir} (/usr/lib64) — the build system ignores libdir")
         if path.startswith("/usr/sbin/"):
             h.notes.append(f"{path} is installed in /usr/sbin; on Rawhide %{{_sbindir}} is "
                            "/usr/bin — pass the correct sbindir to the build system")

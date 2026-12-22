@@ -9,7 +9,7 @@ import sys
 import tarfile
 from pathlib import Path
 
-from . import __version__
+from . import __version__, licenses
 from .acquire import (Acquired, AcquireError, acquire, expand, is_archive_name,
                       repo_name_from_url, source_filename, _name_from_archive)
 from .detect import metadata
@@ -17,7 +17,8 @@ from .detect.buildsys import available_names, detect_build_systems
 from .files import harvest
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
-from .spec.edit import apply_harvest, has_check
+from .spec.edit import (apply_harvest, has_check, remove_buildrequires,
+                        remove_todo)
 from .spec.render import SpecContext, default_packager, render
 from .state import Confidence as C
 from .state import STATE_DIR, Session
@@ -162,11 +163,23 @@ def cmd_new(args: argparse.Namespace) -> int:
         facts.propose("build_system", best.name, best.reason, conf)
     metadata.gather(tree, facts, detections)
     _check_version_agreement(facts, detections, acq)
+    _check_name_agreement(facts, acq)
     session.mark_done("detect")
 
     # 3. Confirm
     prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
     log("\nPackage information:")
+    detected = [d.name for d in detections]
+    build_system = prompter.confirm_fact(
+        facts, "build_system", "Build system",
+        choices=detected or available_names())
+    if build_system not in detected:
+        raise PromptError(
+            f"no supported build system found in the source (supported so far: "
+            f"{', '.join(available_names())})")
+    det = next(d for d in detections if d.name == build_system)
+    if build_system == "python":
+        _confirm_python_layout(facts, prompter, det)
     name = prompter.confirm_fact(facts, "name", "Name", validate=_validate_name)
     prompter.confirm_fact(facts, "version", "Version", validate=_validate_version)
     summary = prompter.confirm_fact(facts, "summary", "Summary",
@@ -176,21 +189,16 @@ def cmd_new(args: argparse.Namespace) -> int:
         facts.set_user("summary", tidy, source=f"{facts.get('summary').source}, tidied")
     for w in warnings:
         log(f"  warning: {w}")
-    prompter.confirm_fact(facts, "license", "License (SPDX)")
+    _flag_invalid_license(facts)
+    license_expr = prompter.confirm_fact(facts, "license", "License (SPDX)",
+                                         validate=licenses.first_error)
+    for problem in licenses.check(license_expr):
+        log(f"  {problem.severity}: {problem.message}")
     prompter.confirm_fact(facts, "url", "URL")
     prompter.confirm_fact(facts, "description", "Description", multiline=True)
-    if not available_names():
-        raise PromptError("no build systems available")
-    build_system = prompter.confirm_fact(facts, "build_system", "Build system",
-                                         choices=available_names())
-    if build_system is None or not any(d.name == build_system for d in detections):
-        raise PromptError(
-            f"no supported build system found in the source (supported so far: "
-            f"{', '.join(available_names())})")
     session.mark_done("confirm")
 
     # 4. Render
-    det = next(d for d in detections if d.name == build_system)
     for note in det.notes:
         log(f"  note: {note}")
     ctx = _make_context(session, acq, det, tree)
@@ -251,6 +259,7 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
         _record(session, result, nocheck=True)
         if result.outcome is Outcome.SUCCESS:
             log("Build succeeded.")
+            remove_todo(spec)
             break
         if result.outcome is Outcome.UNPACKAGED:
             h = harvest(result.unpackaged, name)
@@ -263,13 +272,18 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
             if not prompter.yes_no("Apply these changes to the spec?", default=True):
                 log(f"Spec left unchanged; see {result.build_log}")
                 return 1
-            apply_harvest(spec, h, name)
+            apply_harvest(spec, h, name, files_sub=session.data.get("files_sub"))
             log(f"Updated {spec.name}; rebuilding.")
             continue
         if result.outcome is Outcome.DEPS_UNRESOLVED:
             log("\nThese BuildRequires could not be installed in the buildroot:")
             for br in result.unresolved:
                 log(f"  {br}")
+            if prompter.yes_no("Remove them from the spec and rebuild?", default=True):
+                removed = remove_buildrequires(spec, result.unresolved)
+                if removed:
+                    log(f"Removed {', '.join(removed)}; rebuilding.")
+                    continue
             log(f"Correct them in {spec} and run `src2spec build` again.")
             return 1
         if result.outcome is Outcome.MISSING_FILES:
@@ -316,6 +330,52 @@ def _report_success(result) -> int:
     return 0
 
 
+def _confirm_python_layout(facts, prompter: Prompter, det) -> None:
+    """Library -> python-foo SRPM with python3-foo subpackage; application -> foo."""
+    if det.extra.get("has_scripts"):
+        facts.propose("python_layout", "application", "declares console scripts", C.LOW)
+    else:
+        facts.propose("python_layout", "library", "no console scripts", C.HIGH)
+    layout = prompter.confirm_fact(facts, "python_layout", "Python layout",
+                                   choices=["library", "application"])
+    dist = det.metadata.get("name") or facts.value("name")
+    if layout == "library" and dist and not dist.startswith("python-"):
+        facts.propose("name", f"python-{dist}", "Fedora Python naming guidelines",
+                      C.HIGH)
+
+
+def _flag_invalid_license(facts) -> None:
+    """Make sure a detected license that fails validation is shown to the user."""
+    f = facts.get("license")
+    if f is None or f.confidence >= C.USER:
+        return
+    err = licenses.first_error(f.value)
+    if not err:
+        return
+    suggestion = licenses.suggest(f.value)
+    if suggestion and not licenses.first_error(suggestion):
+        facts.replace("license", suggestion,
+                      f"{f.source}, converted from {f.value!r}", C.LOW)
+    else:
+        f.confidence = min(f.confidence, C.LOW)
+        f.source += f" ({err})"
+
+
+def _check_name_agreement(facts, acq: Acquired) -> None:
+    """Prefer 'libfoo' (repository/tarball) over a declared project name 'foo'."""
+    f, hint = facts.get("name"), acq.name_hint
+    if f is None or hint is None or f.confidence >= C.USER or f.value == hint:
+        return
+    def norm(n: str) -> str:
+        return re.sub(r"[-_.]+", "-", n).lower()
+    if norm(hint) in (norm(f.value), "lib" + norm(f.value)):
+        facts.replace("name", hint, f"source location (build files say {f.value!r})",
+                      C.MEDIUM)
+    elif hint.lower() != f.value.lower():
+        f.confidence = min(f.confidence, C.LOW)
+        f.source += f" (source is named {hint!r})"
+
+
 def _check_version_agreement(facts, detections, acq: Acquired) -> None:
     """Warn and lower confidence when tag and build files disagree on version."""
     if not acq.version or acq.commit:
@@ -352,6 +412,20 @@ def _make_context(session: Session, acq: Acquired, det, tree: Path) -> SpecConte
     doc_files = sorted(p.name for p in tree.iterdir()
                        if p.is_file() and DOC_FILE_RE.match(p.name))
     autospec = session.data.get("autospec", True)
+    bs = dict(det.extra)
+    files_header, files_sub, license_in_files = "%files", None, True
+    if det.name == "python":
+        bs["library"] = facts.value("python_layout") == "library"
+        dist = det.metadata.get("name") or name
+        bs["binary"] = f"python3-{dist}"
+        names = bs.get("import_names") or []
+        bs["save_names"] = " ".join(names) if names else "'*'"
+        files_sub = f"-n {bs['binary']}" if bs["library"] else None
+        files_header = "%files " + (f"{files_sub} " if files_sub else "") + \
+            "-f %{pyproject_files}"
+        # %pyproject_save_files -l puts the license files in %{pyproject_files}.
+        license_in_files = not facts.value("license_files")
+    session.data["files_sub"] = files_sub
     return SpecContext(
         name=name, version=version_field, summary=facts.value("summary"),
         license=facts.value("license"), url=facts.value("url") or "",
@@ -360,7 +434,8 @@ def _make_context(session: Session, acq: Acquired, det, tree: Path) -> SpecConte
         license_files=facts.value("license_files", []), doc_files=doc_files,
         has_tests=det.has_tests, noarch=det.arch_independent, globals=globals_,
         setup_dir=setup_dir, tarbomb=acq.setup_dir is None and acq.kind != "local-dir",
-        autospec=autospec, packager="" if autospec else default_packager())
+        autospec=autospec, packager="" if autospec else default_packager(),
+        bs=bs, files_header=files_header, license_in_files=license_in_files)
 
 
 def _finalize_source0(session: Session, acq: Acquired, macros: dict[str, str]) -> str:

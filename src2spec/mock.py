@@ -40,12 +40,16 @@ class BuildResult:
         return self.resultdir / "root.log"
 
     def log_tail(self, lines: int = 30) -> str:
-        # mock.out ends with mock's own summary of what failed (buildroot
-        # installation, rpmbuild, ...); build.log is only useful past setup.
-        for p in (self.resultdir / "mock.out", self.build_log):
-            if p.is_file() and p.stat().st_size:
-                return "\n".join(p.read_text(errors="replace").splitlines()[-lines:])
-        return ""
+        """The most informative tail: build.log if rpmbuild failed, else mock's output."""
+        build = self.build_log.read_text(errors="replace") if self.build_log.is_file() else ""
+        if re.search(r"^(error: |RPM build errors:)", build, re.M):
+            # Drop the %set_build_flags noise (+ export FOO, + FOO=...).
+            kept = [ln for ln in build.splitlines()
+                    if not re.match(r"^\+ (export \w+$|\w+=)", ln)]
+            return "\n".join(kept[-lines:])
+        out = self.resultdir / "mock.out"
+        text = out.read_text(errors="replace") if out.is_file() else build
+        return "\n".join(text.splitlines()[-lines:])
 
 
 class MockError(Exception):

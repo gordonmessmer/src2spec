@@ -34,6 +34,9 @@ class SpecContext:
     autospec: bool = True
     packager: str = ""
     changelog_date: str = ""
+    bs: dict = field(default_factory=dict)   # detector-specific template inputs
+    files_header: str = "%files"
+    license_in_files: bool = True
 
 
 def _env() -> jinja2.Environment:
@@ -60,8 +63,9 @@ def wrap_description(text: str, width: int = 79) -> str:
 
 def _sort_buildrequires(brs: list[str]) -> list[str]:
     """Toolchain first, then the rest alphabetically (a common Fedora layout)."""
-    toolchain = [b for b in brs if b in {"gcc", "gcc-c++", "make", "meson", "cmake",
-                                         "ninja-build", "gcc-gfortran", "vala"}]
+    toolchain = [b for b in brs if b in {"gcc", "gcc-c++", "gcc-gfortran", "make", "meson",
+                                         "cmake", "ninja-build", "vala", "autoconf",
+                                         "automake", "libtool", "python3-devel"}]
     rest = sorted((b for b in brs if b not in toolchain), key=str.lower)
     return list(dict.fromkeys(toolchain + rest))
 

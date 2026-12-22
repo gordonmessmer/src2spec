@@ -76,8 +76,8 @@ src2spec/
 | | Scope | Exit criterion |
 |---|---|---|
 | **M0** ✅ | CLI, state model, acquisition, metadata, Meson template, rendering | Plausible spec for a simple Meson project (no mock) |
-| **M1** | mock runner, file-list harvest, path macroization, basic `-devel` split and `%find_lang`, `specfile`-based edits | Simple C project -> spec that builds in mock with correct `%files` |
-| **M2** | CMake, Autotools, Makefile, Python detectors; license validation | Golden-spec tests on ~10 real projects |
+| **M1** ✅ | mock runner, file-list harvest, path macroization, basic `-devel` split and `%find_lang`, `specfile`-based edits | Simple C project -> spec that builds in mock with correct `%files` |
+| **M2** ✅ | CMake, Autotools, Makefile, Python detectors; license validation | Golden-spec tests on ~10 real projects |
 | **M3** | BR inference + failure-log loop | 5+-dependency project from URL to successful build interactively |
 | **M4** | `-doc`/`-static`/header-only/plugin splits, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
 | **M5** | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
@@ -85,12 +85,35 @@ src2spec/
 | **M7** | Rust/Go apps outside registries (vendoring, license aggregation), Perl, qmake | |
 | **M8** | Non-interactive/CI polish, EPEL targets, package src2spec itself, docs | |
 
+## Backlog from real-project runs
+
+Found by `tests/integration/run-projects.sh`; fixed items are covered by unit tests.
+
+- M3: map `AC_CHECK_LIB`/`AC_SEARCH_LIBS`/`AC_CHECK_HEADERS` and CMake `find_library`/
+  `find_path` to packages via `dnf repoquery --whatprovides`.
+- M3: parse common configure/CMake/Meson/compiler failures in build.log into BR
+  suggestions.
+- M4: `%check` failures caused by missing tools (click's pager tests need `less`):
+  offer a BuildRequires or a targeted `-k 'not ...'` / `--exclude-regex` skip with a
+  justification comment.
+- M4: libraries installed to /usr/lib by build systems that ignore libdir: suggest
+  the right configure/CMake option instead of only warning.
+- M5: rpmlint spelling false positives in descriptions (e.g. Wayland jargon).
+- M3: alternative dependency chains (tmux's configure tries tinfow, tinfo, ncursesw,
+  ncurses; jemalloc and utf8proc are opt-in) currently all become BuildRequires;
+  unresolvable ones are dropped by the build loop, but the rest should be pruned to
+  what configure actually uses (compare config.log / root.log).
+- M3: map CMake projects that hard-code `lib` via `set(INSTALL_LIB_DIR lib)` to
+  `-DINSTALL_LIB_DIR=%{_libdir}`-style arguments instead of only lowering the score.
+
 ## Testing
 
 - Unit tests for detectors against synthetic trees.
 - Captured build.log corpus as fixtures for `logparse/`.
 - Golden-spec tests on pinned upstream tarballs.
 - mock/fedora-review integration tests behind a `slow` pytest marker.
+- `tests/integration/run-projects.sh OUTROOT URL...` runs the full flow on real
+  projects (in the fedora-review container).
 
 ## Development host requirements
 

@@ -68,8 +68,13 @@ def _with_entries(section: Section, entries: list[str]) -> tuple[list[str], list
     return lines + added, added
 
 
-def apply_harvest(spec_path: Path, h: Harvest, name: str) -> list[str]:
-    """Merge harvested entries into the spec; return human-readable changes."""
+def apply_harvest(spec_path: Path, h: Harvest, name: str,
+                  files_sub: str | None = None) -> list[str]:
+    """Merge harvested entries into the spec; return human-readable changes.
+
+    files_sub selects the %files section that receives main-package entries,
+    e.g. "-n python3-foo" for Python libraries.
+    """
     changes: list[str] = []
     spec = Specfile(str(spec_path), autosave=False)
     with spec.sections() as secs:
@@ -92,13 +97,17 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str) -> list[str]:
                 changes += [f"%install: {ln}" for ln in new]
 
         # main %files
-        idx = _find(secs, "files")
+        idx = _find(secs, "files", files_sub)
         if idx is None:
-            raise ValueError("spec has no %files section")
+            raise ValueError(f"spec has no %files {files_sub or ''} section")
         data, added = _with_entries(secs[idx], h.main)
         _, _, existing_fs = _parse_id(secs[idx])
         fs = existing_fs + [f for f in lang_files if f not in existing_fs]
-        opts = _opts(*[w for f in fs for w in ("-f", f)]) if fs else secs[idx].options
+        if fs != existing_fs:
+            words = files_sub.split() if files_sub else []
+            opts = _opts(*words, *[w for f in fs for w in ("-f", f)])
+        else:
+            opts = secs[idx].options
         secs[idx] = _section("files", opts, data + [""])
         changes += [f"%files: {e}" for e in added]
         changes += [f"%files: -f {f}" for f in fs if f not in existing_fs]
@@ -121,7 +130,7 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str) -> list[str]:
                 changes.append("added %package devel")
             didx = _find(secs, "files", "devel")
             if didx is None:
-                main_idx = _find(secs, "files")
+                main_idx = _find(secs, "files", files_sub)
                 secs.insert(main_idx + 1, _section("files", _opts("devel"),
                                                   data=h.devel + [""]))
                 changes += [f"%files devel: {e}" for e in h.devel]
@@ -138,3 +147,30 @@ def has_check(spec_path: Path) -> bool:
     with spec.sections() as secs:
         idx = _find(secs, "check")
         return idx is not None and any(ln.strip() for ln in secs[idx])
+
+
+def remove_todo(spec_path: Path) -> bool:
+    """Drop the %files placeholder comment once the file list is complete."""
+    text = spec_path.read_text()
+    lines = [ln for ln in text.splitlines(keepends=True) if TODO_MARK not in ln]
+    new = "".join(lines)
+    if new != text:
+        spec_path.write_text(new)
+        return True
+    return False
+
+
+def remove_buildrequires(spec_path: Path, brs: list[str]) -> list[str]:
+    """Remove 'BuildRequires: X' lines naming exactly one of brs; return removed."""
+    import re
+    wanted = set(brs)
+    removed, out = [], []
+    for line in spec_path.read_text().splitlines(keepends=True):
+        m = re.match(r"^BuildRequires:\s*(\S+)\s*$", line)
+        if m and m[1] in wanted:
+            removed.append(m[1])
+            continue
+        out.append(line)
+    if removed:
+        spec_path.write_text("".join(out))
+    return removed

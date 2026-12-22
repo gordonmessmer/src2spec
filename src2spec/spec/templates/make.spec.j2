@@ -1,0 +1,16 @@
+{% extends "base.spec.j2" %}
+{% set make_args = (" " + bs.make_vars | join(" ")) if bs.make_vars else "" %}
+{% block build %}
+%make_build{{ make_args }}
+{%- endblock %}
+{% block install %}
+{% if bs.install_target %}
+%make_install{{ make_args }}
+{%- else %}
+# TODO: upstream has no install target; adjust as needed
+install -Dpm 0755 -t %{buildroot}%{_bindir} {{ name }}
+{%- endif %}
+{%- endblock %}
+{% block check %}
+%make_build {{ bs.test_target }}
+{%- endblock %}
