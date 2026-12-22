@@ -24,6 +24,7 @@ from . import review as rv
 from .logparse import analyze, failed_tests, network_failure
 from .resolve import Resolver, resolve_want
 from .spec.edit import (add_buildrequires, add_meson_args, apply_harvest,
+                        disable_debuginfo,
                         buildrequires, disable_tests, ignore_test_failures,
                         skip_tests,
                         has_check, remove_buildrequires, remove_todo)
@@ -210,7 +211,9 @@ def cmd_new(args: argparse.Namespace) -> int:
     detections = detect_build_systems(tree)
     if detections:
         best = detections[0]
-        conf = C.HIGH if len(detections) == 1 else C.MEDIUM
+        # Competing build systems are the user's call (e.g. a native library with a
+        # top-level pyproject.toml for its bindings); -y takes the top score.
+        conf = C.HIGH if len(detections) == 1 else C.LOW
         facts.propose("build_system", best.name, best.reason, conf)
     metadata.gather(tree, facts, detections)
     _check_version_agreement(facts, detections, acq)
@@ -335,6 +338,10 @@ def _confirm(facts, prompter: Prompter, detections, fedora_check=None):
     """Confirm facts; returns the chosen Detection, or None if the user stopped."""
     log("\nPackage information:")
     detected = [d.name for d in detections]
+    if len(detections) > 1:
+        log("  Several build systems were found:")
+        for d in detections:
+            log(f"    {d.name:<10} {d.reason}")
     build_system = prompter.confirm_fact(
         facts, "build_system", "Build system",
         choices=detected or available_names())
@@ -345,6 +352,10 @@ def _confirm(facts, prompter: Prompter, detections, fedora_check=None):
     det = next(d for d in detections if d.name == build_system)
     if build_system == "python":
         _confirm_python_layout(facts, prompter, det)
+    if build_system == "qmake":
+        _confirm_qt_version(facts, prompter, det)
+    if build_system == "scripts":
+        _confirm_scripts(facts, prompter, det)
     name = prompter.confirm_fact(facts, "name", "Name", validate=_validate_name)
     if fedora_check is not None and not fedora_check(name):
         return None
@@ -482,6 +493,15 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
                     log(f"Removed {', '.join(removed)}; rebuilding.")
                     continue
             log(f"Correct them in {spec} and run `src2spec build` again.")
+            return 1, result
+        if result.outcome is Outcome.NO_DEBUGINFO:
+            if disable_debuginfo(spec):
+                log("\nThe build installs nothing compiled (e.g. a header-only library), "
+                    "so there is no debuginfo; added %global debug_package %{nil}. "
+                    "Rebuilding.")
+                continue
+            log(f"\nrpm found no debug sources even with debuginfo disabled; see "
+                f"{result.build_log}")
             return 1, result
         if result.outcome is Outcome.MISSING_FILES:
             log("\n%files lists paths that were not installed:")
@@ -728,6 +748,9 @@ def _describe_harvest(h) -> list[str]:
     lines = [f"BuildRequires: {b}" for b in h.buildrequires]
     lines += [f"%install: {ln}" for ln in h.install_extra]
     lines += [f"%install: %find_lang {d}" for d in h.lang_domains]
+    if h.header_only:
+        lines.append("layout: header-only library (-devel only, Provides: %{name}-static"
+                     + (", noarch)" if h.devel_noarch else ")"))
     lines += [f"%files: {e}" for e in h.main]
     lines += [f"%files devel: {e}" for e in h.devel]
     lines += [f"%check: {ln}" for ln in h.check_lines]
@@ -805,6 +828,34 @@ def _confirm_python_layout(facts, prompter: Prompter, det) -> None:
     if layout == "library" and dist and not dist.startswith("python-"):
         facts.propose("name", f"python-{dist}", "Fedora Python naming guidelines",
                       C.HIGH)
+
+
+def _confirm_qt_version(facts, prompter: Prompter, det) -> None:
+    from .detect.buildsys.qmake import apply_qt_version
+    hint, why = det.extra.get("qt_hint", (None, ""))
+    if hint:
+        facts.propose("qt_version", hint, why, C.MEDIUM)
+    else:
+        # Nothing in the .pro files says; Fedora prefers Qt 6 for new packages.
+        facts.propose("qt_version", "6", "no version-specific modules; Qt 6 preferred",
+                      C.LOW)
+    major = prompter.confirm_fact(facts, "qt_version", "Qt major version",
+                                  choices=["5", "6"])
+    apply_qt_version(det, major)
+
+
+def _confirm_scripts(facts, prompter: Prompter, det) -> None:
+    """Which files go to %{_bindir} is a guess: confirm or edit the list."""
+    facts.propose("scripts", "\n".join(det.extra["scripts"]),
+                  "files with a #! line (helpers like install.sh skipped)", C.LOW)
+    value = prompter.confirm_fact(facts, "scripts", "Scripts to install in %{_bindir} "
+                                  "(one per line)", multiline=True)
+    chosen = [ln.strip() for ln in value.splitlines() if ln.strip()]
+    det.extra["scripts"] = chosen
+    det.extra["python_scripts"] = [p for p in det.extra.get("python_scripts", [])
+                                   if p in chosen]
+    if not det.extra["python_scripts"] and "python3-devel" in det.buildrequires:
+        det.buildrequires.remove("python3-devel")
 
 
 def _flag_invalid_license(facts) -> None:

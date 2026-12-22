@@ -107,6 +107,16 @@ def _ldlib(m):
     return Want("lib", (m[1],), "linker")
 
 
+# qmake: "Project ERROR: Unknown module(s) in QT: svg webenginewidgets"
+@rule(r"Project ERROR: Unknown module\(s\) in QT: ([\w -]+)")
+def _qmake_module(m):
+    from .detect.buildsys.qmake import QT_MODULES
+    major = "5" if re.search(r"qmake-qt5|/qt5/bin/qmake", m.string) else "6"
+    mod = m[1].split()[0].removesuffix("-private")
+    suffix = QT_MODULES.get(mod, mod[:1].upper() + mod[1:])
+    return Want("capability", (f"cmake(Qt{major}{suffix})",), "qmake QT module")
+
+
 # Shell / tools
 @rule(r"(?:^|\s|/)([\w.+-]+): command not found$", re.M)
 @rule(r"(?:^|/)(?:sh|dash): \d+: ([\w.+-]+): not found$", re.M)

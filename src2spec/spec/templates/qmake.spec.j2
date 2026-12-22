@@ -1,0 +1,19 @@
+{% extends "base.spec.j2" %}
+{% block build %}
+{{ bs.qmake_macro }}{{ (" " + bs.qmake_args | join(" ")) if bs.qmake_args else "" }}{{ (" " + bs.pro_file) if bs.pro_file else "" }}
+%make_build
+{%- endblock %}
+{% block install %}
+{% if bs.install_target %}
+%make_install INSTALL_ROOT=%{buildroot}
+{%- else %}
+# TODO: the .pro files have no INSTALLS; adjust as needed
+install -Dpm 0755 -t %{buildroot}%{_bindir} {{ name }}
+{%- endif %}
+{%- endblock %}
+{% block check %}
+{% if bs.gui_tests %}
+export QT_QPA_PLATFORM=offscreen
+{% endif %}
+%make_build check
+{%- endblock %}

@@ -1,0 +1,20 @@
+{% extends "base.spec.j2" %}
+{% block build %}
+# Nothing to build.
+{%- endblock %}
+{% block install %}
+install -Dpm 0755 -t %{buildroot}%{_bindir} {{ bs.scripts | join(" ") }}
+{% for path, section in bs.man_pages %}
+install -Dpm 0644 -t %{buildroot}%{_mandir}/man{{ section }} {{ path }}
+{% endfor %}
+{% for path, dir, dest in bs.completions %}
+install -Dpm 0644 {{ path }} %{buildroot}{{ dir }}/{{ dest }}
+{% endfor %}
+{% if bs.python_scripts %}
+%py3_shebang_fix{% for s in bs.python_scripts %} %{buildroot}%{_bindir}/{{ s.rsplit("/", 1)[-1] }}{% endfor %}
+
+{% endif %}
+{%- endblock %}
+{% block check %}
+bats {{ bs.bats_dir }}
+{%- endblock %}

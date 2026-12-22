@@ -87,8 +87,29 @@ src2spec/
 | **M4** ✅ | `-static` handling, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
 | **M5** ✅ | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
 | **M6** ✅ | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
-| **M7** | Ask when several build systems match; header-only libraries (`-devel`-only layout); qmake (Qt 5/6); plain scripts (no build system) | A header-only library, a Qt application and a script-only project each build in mock |
+| **M7** ✅ | Ask when several build systems match; header-only libraries (`-devel`-only layout); qmake (Qt 5/6); plain scripts (no build system) | A header-only library, a Qt application and a script-only project each build in mock |
 | **M8** | Non-interactive/CI polish, EPEL targets, package src2spec itself, docs | |
+
+## Build systems added in M7
+
+- **Header-only libraries** are recognised after the first build: the main
+  package would hold only docs while -devel has headers and no shared library.
+  Following the guidelines, everything moves to -devel, which gets
+  `Provides: %{name}-static`, no base package is built, the base package is
+  never noarch, -devel is noarch unless it installs into %{_libdir}, and
+  `%global debug_package %{nil}` is added (rpm otherwise fails on an empty
+  debugsourcefiles.list before the unpackaged-files check; that failure is now
+  its own outcome).
+- **qmake:** `%{qmake_qt5}`/`%{qmake_qt6}`, `%make_install INSTALL_ROOT=...`,
+  Qt modules as `cmake(QtNModule)` BuildRequires, `qtN-linguist` for
+  translations, `QT_QPA_PLATFORM=offscreen` for GUI tests. The Qt major version
+  comes from version-specific modules or QT_MAJOR_VERSION checks, otherwise it
+  is asked (Qt 6 preferred). Windows/macOS scopes and project-internal
+  libraries are ignored.
+- **Plain scripts:** only when there are no build files at all. Scripts with
+  a shebang (helpers like install.sh skipped) are a list the user confirms or
+  edits; man pages and bash/zsh/fish completions are installed; noarch;
+  `%py3_shebang_fix` for Python scripts; bats tests in %check.
 
 ## Not planned
 
@@ -107,6 +128,10 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
   the right configure/Make option instead of only warning (CMake is handled).
 - `-doc` and plugin subpackage splits (deferred from M4; header-only libraries
   are in M7).
+- README summaries can pick an unhelpful sentence (ani-cli: "ani-cli is on
+  scoop."); skip paragraphs about installation channels and package managers.
+- Scripts projects: commands the scripts run (curl, jq, ...) aren't turned
+  into Requires; a scan for common commands could propose them.
 - When `%check` is disabled, drop BuildRequires that were only added for it
   (earlyoom keeps `golang` after its network-dependent Go tests are disabled).
 - Autotools/CMake equivalent of Meson feature disabling: map unavailable
@@ -128,10 +153,9 @@ value or a change, with `-y` accepting everything as now. Until then, editing
 the spec between steps works (later edits preserve user changes).
 
 Metadata:
-- [ ] Ask when more than one build system is detected (record the top-scoring
-      one at LOW confidence, so it's prompted; `-y` still takes the top score).
-      Today a top-level pyproject.toml (score 92) silently beats Meson (90) and
-      CMake (85) at MEDIUM confidence, which isn't below the prompt threshold.
+- [x] Ask when more than one build system is detected (M7: the top-scoring
+      one is recorded at LOW confidence, so it's prompted; `-y` still takes the
+      top score).
 - [ ] Show the tidied summary (period, leading name or article removed,
       shortened) before applying it, instead of changing the user's answer
       silently.

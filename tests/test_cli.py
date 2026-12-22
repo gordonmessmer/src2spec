@@ -96,3 +96,27 @@ def test_user_facts_not_replaced():
     f.set_user("name", "mine")
     f.replace("name", "other", "detector", Confidence.LOW)
     assert f.value("name") == "mine"
+
+
+def test_competing_build_systems_are_asked(meson_tree, tmp_path, monkeypatch):
+    (meson_tree / "CMakeLists.txt").write_text("project(hello C)\n")
+    prompts = []
+    answers = iter(["cmake"])
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        return next(answers, "")
+    monkeypatch.setattr("builtins.input", fake_input)
+    out = tmp_path / "out"
+    rc = main(["new", str(meson_tree), "-o", str(out), "--no-build", "--no-resolve",
+               "--summary", "S", "--url", "https://e.org"])
+    assert rc == 0
+    assert prompts[0].startswith("  Build system [meson]")
+    assert "%cmake" in (out / "hello.spec").read_text()
+
+
+def test_competing_build_systems_non_interactive(meson_tree, tmp_path):
+    (meson_tree / "CMakeLists.txt").write_text("project(hello C)\n")
+    out = tmp_path / "out"
+    assert main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
+                 "--summary", "S", "--url", "https://e.org"]) == 0
+    assert "%meson" in (out / "hello.spec").read_text()

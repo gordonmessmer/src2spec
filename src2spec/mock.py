@@ -17,6 +17,7 @@ class Outcome(enum.Enum):
     UNPACKAGED = "unpackaged files"   # %install produced files missing from %files
     MISSING_FILES = "files not found" # %files lists paths that were not installed
     DEPS_UNRESOLVED = "unresolvable BuildRequires"
+    NO_DEBUGINFO = "nothing to put in -debugsource"   # arched package, nothing compiled
     FAILED = "failed"                 # anything else (M3 adds detailed parsing)
 
 
@@ -118,6 +119,10 @@ def classify(returncode: int, build_log: str,
         return Outcome.MISSING_FILES, unpackaged, missing
     if unpackaged:
         return Outcome.UNPACKAGED, unpackaged, []
+    # rpm fails here before checking for unpackaged files when an arched package
+    # installs nothing compiled (header-only libraries, data-only packages).
+    if re.search(r"Empty %files file \S*/debugsourcefiles\.list", build_log):
+        return Outcome.NO_DEBUGINFO, [], []
     return Outcome.FAILED, [], []
 
 

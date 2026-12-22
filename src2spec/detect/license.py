@@ -25,9 +25,23 @@ class LicenseMatch:
 
 
 def find_license_files(tree: Path) -> list[str]:
-    """License files in the top-level directory, relative names, sorted."""
-    return sorted(p.name for p in tree.iterdir()
-                  if p.is_file() and LICENSE_FILE_RE.match(p.name))
+    """License files in the top-level directory, relative paths, sorted.
+
+    A symlink (REUSE layouts link LICENSE -> LICENSES/GPL-3.0-or-later.txt) is
+    replaced by its target, since %license would package a dangling link.
+    """
+    out = set()
+    root = tree.resolve()
+    for p in tree.iterdir():
+        if not (p.is_file() and LICENSE_FILE_RE.match(p.name)):
+            continue
+        if p.is_symlink():
+            target = p.resolve()
+            if target.is_relative_to(root):
+                out.add(str(target.relative_to(root)))
+            continue
+        out.add(p.name)
+    return sorted(out)
 
 
 def _norm(text: str) -> str:
@@ -85,7 +99,7 @@ def identify_text(text: str) -> tuple[str, bool] | None:
 def detect_licenses(tree: Path) -> list[LicenseMatch]:
     matches = []
     for name in find_license_files(tree):
-        if _NON_IDENTIFYING.match(name):
+        if _NON_IDENTIFYING.match(Path(name).name):
             continue
         try:
             text = (tree / name).read_text(errors="replace")[:20000]

@@ -40,8 +40,10 @@ def all_detectors() -> list[Detector]:
     from .make import MakeDetector
     from .meson import MesonDetector
     from .python import PythonDetector
+    from .qmake import QmakeDetector
+    from .scripts import ScriptsDetector
     return [PythonDetector(), MesonDetector(), CMakeDetector(), AutotoolsDetector(),
-            MakeDetector()]
+            QmakeDetector(), MakeDetector(), ScriptsDetector()]
 
 
 def detect_build_systems(tree: Path) -> list[Detection]:

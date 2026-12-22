@@ -192,3 +192,40 @@ def test_disable_tests_with_make_vars(tmp_path):
     text = p.read_text()
     assert text.startswith("# tests require network access\n%bcond check 0\n")
     assert "%if %{with check}\n%make_build VERSION=%{version} PREFIX=%{_prefix} test\n%endif" in text
+
+
+def test_apply_header_only(tmp_path):
+    from src2spec.files import harvest
+    spec = tmp_path / "hello.spec"
+    spec.write_text(SPEC.replace("Source0:        hello-1.0.tar.gz\n",
+                                 "Source0:        hello-1.0.tar.gz\n\nBuildArch:      noarch\n"))
+    h = harvest(["/usr/include/hello/hello.hpp", "/usr/share/pkgconfig/hello.pc"], "hello")
+    apply_harvest(spec, h, "hello")
+    text = spec.read_text()
+    assert text.startswith("%global debug_package %{nil}\n\nName:")
+    assert "BuildArch:      noarch\n\n%description\nSays" not in text
+    pkg = text.split("%package devel\n", 1)[1].split("\n%description devel", 1)[0]
+    assert "Provides:       %{name}-static = %{version}-%{release}" in pkg
+    assert "BuildArch:      noarch" in pkg
+    assert "Requires:" not in pkg
+    assert "\n%files\n" not in text
+    files = text.split("%files devel\n", 1)[1].split("\n%changelog", 1)[0]
+    assert "%license LICENSE" in files and "%{_includedir}/%{name}/" in files
+    assert "TODO" not in files
+    # A later harvest on the converted spec still works (no base %files).
+    h2 = harvest(["/usr/include/hello/extra.hpp"], "hello")
+    h2.header_only = False
+    apply_harvest(spec, h2, "hello")
+    assert "\n%files\n" not in spec.read_text()
+
+
+def test_no_debuginfo_outcome(tmp_path):
+    from src2spec.mock import Outcome, classify
+    from src2spec.spec.edit import disable_debuginfo
+    log = ("Processing files: x-debugsource-1-1.fc46.x86_64\n"
+           "error: Empty %files file /builddir/build/BUILD/x-1-build/x-1/debugsourcefiles.list\n")
+    assert classify(1, log)[0] is Outcome.NO_DEBUGINFO
+    spec = tmp_path / "x.spec"
+    spec.write_text(SPEC)
+    assert disable_debuginfo(spec) and not disable_debuginfo(spec)
+    assert spec.read_text().startswith("%global debug_package %{nil}\n\nName:")

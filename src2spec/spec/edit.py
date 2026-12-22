@@ -100,48 +100,22 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str,
                                      body + new + [""])
                 changes += [f"%install: {ln}" for ln in new]
 
+        if h.header_only or _is_header_only_spec(secs):
+            changes += _apply_header_only(secs, h, files_sub)
+            h = _merged_into_devel(h)
+
         # main %files
         idx = _find(secs, "files", files_sub)
-        if idx is None:
+        if idx is None and h.header_only:
+            pass        # no base package: everything went to -devel above
+        elif idx is None:
             raise ValueError(f"spec has no %files {files_sub or ''} section")
-        data, added = _with_entries(secs[idx], h.main)
-        _, _, existing_fs = _parse_id(secs[idx])
-        fs = existing_fs + [f for f in lang_files if f not in existing_fs]
-        if fs != existing_fs:
-            words = files_sub.split() if files_sub else []
-            opts = _opts(*words, *[w for f in fs for w in ("-f", f)])
         else:
-            opts = secs[idx].options
-        secs[idx] = _section("files", opts, data + [""])
-        changes += [f"%files: {e}" for e in added]
-        changes += [f"%files: -f {f}" for f in fs if f not in existing_fs]
+            changes += _merge_main_files(secs, idx, h, lang_files, files_sub)
 
         # -devel subpackage
         if h.devel:
-            if _find(secs, "package", "devel") is None:
-                desc_idx = _find(secs, "description")
-                insert_at = (desc_idx + 1) if desc_idx is not None else 1
-                secs.insert(insert_at, _section("package", _opts("devel"), data=[
-                    "Summary:        Development files for %{name}",
-                    "Requires:       %{name}%{?_isa} = %{version}-%{release}",
-                    "",
-                ]))
-                secs.insert(insert_at + 1, _section("description", _opts("devel"), data=[
-                    "The %{name}-devel package contains libraries and header files for",
-                    "developing applications that use %{name}.",
-                    "",
-                ]))
-                changes.append("added %package devel")
-            didx = _find(secs, "files", "devel")
-            if didx is None:
-                main_idx = _find(secs, "files", files_sub)
-                secs.insert(main_idx + 1, _section("files", _opts("devel"),
-                                                  data=h.devel + [""]))
-                changes += [f"%files devel: {e}" for e in h.devel]
-            else:
-                data, added = _with_entries(secs[didx], h.devel)
-                secs[didx] = _section("files", secs[didx].options, data=data + [""])
-                changes += [f"%files devel: {e}" for e in added]
+            changes += _merge_devel(secs, h, files_sub)
 
         # %check validation (desktop files, AppStream metadata)
         if h.check_lines:
@@ -174,9 +148,140 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str,
                 secs[idx] = _section(name_, secs[idx].options, body + new + [""])
                 changes += [f"%{name_}: {ln}" for ln in new]
     spec.save()
+    if h.header_only:
+        changes += _header_only_preamble(spec_path)
     if h.buildrequires:
         changes += [f"BuildRequires: {b}" for b in add_buildrequires(spec_path,
                                                                      h.buildrequires)]
+    return changes
+
+
+def _merge_main_files(secs, idx: int, h: Harvest, lang_files: list[str],
+                      files_sub: str | None) -> list[str]:
+    changes = []
+    data, added = _with_entries(secs[idx], h.main)
+    _, _, existing_fs = _parse_id(secs[idx])
+    fs = existing_fs + [f for f in lang_files if f not in existing_fs]
+    if fs != existing_fs:
+        words = files_sub.split() if files_sub else []
+        opts = _opts(*words, *[w for f in fs for w in ("-f", f)])
+    else:
+        opts = secs[idx].options
+    secs[idx] = _section("files", opts, data + [""])
+    changes += [f"%files: {e}" for e in added]
+    changes += [f"%files: -f {f}" for f in fs if f not in existing_fs]
+    return changes
+
+
+def _merge_devel(secs, h: Harvest, files_sub: str | None) -> list[str]:
+    changes = []
+    if _find(secs, "package", "devel") is None:
+        desc_idx = _find(secs, "description")
+        insert_at = (desc_idx + 1) if desc_idx is not None else 1
+        secs.insert(insert_at, _section("package", _opts("devel"), data=[
+            "Summary:        Development files for %{name}",
+            "Requires:       %{name}%{?_isa} = %{version}-%{release}",
+            "",
+        ]))
+        secs.insert(insert_at + 1, _section("description", _opts("devel"), data=[
+            "The %{name}-devel package contains libraries and header files for",
+            "developing applications that use %{name}.",
+            "",
+        ]))
+        changes.append("added %package devel")
+    didx = _find(secs, "files", "devel")
+    if didx is None:
+        main_idx = _find(secs, "files", files_sub)
+        if main_idx is None:
+            main_idx = max(i for i, x in enumerate(secs) if _parse_id(x)[0] != "changelog")
+        secs.insert(main_idx + 1, _section("files", _opts("devel"), data=h.devel + [""]))
+        changes += [f"%files devel: {e}" for e in h.devel]
+    else:
+        data, added = _with_entries(secs[didx], h.devel)
+        secs[didx] = _section("files", secs[didx].options, data=data + [""])
+        changes += [f"%files devel: {e}" for e in added]
+    return changes
+
+
+_STATIC_PROVIDES = "Provides:       %{name}-static = %{version}-%{release}"
+
+
+def _is_header_only_spec(secs) -> bool:
+    """A spec already converted to the header-only layout."""
+    idx = _find(secs, "package", "devel")
+    return idx is not None and any(ln.strip() == _STATIC_PROVIDES for ln in secs[idx]) \
+        and _find(secs, "files") is None
+
+
+def _merged_into_devel(h: Harvest) -> Harvest:
+    from dataclasses import replace
+    devel = h.devel + [e for e in h.main if e not in h.devel]
+    return replace(h, main=[], devel=devel, header_only=True)
+
+
+def _header_only_preamble(spec_path: Path) -> list[str]:
+    """No debuginfo (nothing compiled is installed) and an arched base package."""
+    import re
+    text = spec_path.read_text()
+    changes = []
+    head, sep, rest = text.partition("\n%description")
+    # The base package must not be noarch (tests run on every architecture).
+    new_head = re.sub(r"(?m)^BuildArch:\s*noarch\s*\n(\n(?=\n))?", "", head)
+    if new_head != head:
+        changes.append("removed BuildArch: noarch from the base package")
+    if changes:
+        spec_path.write_text(new_head + sep + rest)
+    if disable_debuginfo(spec_path):
+        changes.append("%global debug_package %{nil}")
+    return changes
+
+
+def disable_debuginfo(spec_path: Path) -> bool:
+    """Add `%global debug_package %{nil}` at the top; True if added."""
+    import re
+    text = spec_path.read_text()
+    if re.search(r"(?m)^%(global|define)\s+debug_package\s+%\{nil\}", text):
+        return False
+    spec_path.write_text("%global debug_package %{nil}\n\n" + text)
+    return True
+
+
+def _apply_header_only(secs, h: Harvest, files_sub: str | None) -> list[str]:
+    """Convert to the header-only layout: -devel only, Provides -static."""
+    changes: list[str] = []
+    # -devel package: Provides -static, no Requires on the (absent) base package.
+    pidx = _find(secs, "package", "devel")
+    if pidx is None:
+        desc_idx = _find(secs, "description")
+        insert_at = (desc_idx + 1) if desc_idx is not None else 1
+        secs.insert(insert_at, _section("package", _opts("devel"), data=[
+            "Summary:        Development files for %{name}", ""]))
+        secs.insert(insert_at + 1, _section("description", _opts("devel"), data=[
+            "The %{name}-devel package contains the %{name} header-only library.", ""]))
+        pidx = insert_at
+        changes.append("added %package devel")
+    body = [ln for ln in _body(secs[pidx]) if not ln.startswith("Requires:       %{name}")]
+    if _STATIC_PROVIDES not in body:
+        body.append(_STATIC_PROVIDES)
+        changes.append("%package devel: Provides: %{name}-static = %{version}-%{release}")
+    if h.devel_noarch and not any(ln.startswith("BuildArch:") for ln in body):
+        body.append("BuildArch:      noarch")
+        changes.append("%package devel: BuildArch: noarch")
+    secs[pidx] = _section("package", secs[pidx].options, body + [""])
+
+    # The base package's %license/%doc lines move to %files devel; the base
+    # %files section goes away so no (empty) base package is built.
+    midx = _find(secs, "files", files_sub)
+    if midx is not None:
+        moved = [ln for ln in _body(secs[midx]) if ln.strip() and TODO_MARK not in ln]
+        del secs[midx]
+        didx = _find(secs, "files", "devel")
+        if didx is None:
+            secs.insert(midx, _section("files", _opts("devel"), data=moved + [""]))
+        else:
+            data, _ = _with_entries(secs[didx], moved)
+            secs[didx] = _section("files", secs[didx].options, data=data + [""])
+        changes.append("removed the base package's %files (header-only library)")
     return changes
 
 

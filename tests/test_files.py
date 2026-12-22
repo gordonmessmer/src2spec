@@ -167,3 +167,40 @@ def test_integration_files():
         "desktop-file-validate %{buildroot}%{_datadir}/applications/org.example.Foo.desktop",
         "appstream-util validate-relax --nonet "
         "%{buildroot}%{_metainfodir}/org.example.Foo.metainfo.xml"]
+
+
+def test_header_only_classification():
+    from src2spec.files import harvest
+    h = harvest(["/usr/include/fmt/core.h", "/usr/include/fmt/format.h",
+                 "/usr/share/cmake/fmt/fmt-config.cmake",
+                 "/usr/share/pkgconfig/fmt.pc",
+                 "/usr/share/doc/fmt/README.md"], "fmt")
+    assert h.header_only and h.devel_noarch and h.main == []
+    assert "%{_includedir}/%{name}/" in h.devel and "%{_pkgdocdir}/" in h.devel
+
+    h = harvest(["/usr/include/foo.hpp", "/usr/lib64/cmake/foo/foo-config.cmake"], "foo")
+    assert h.header_only and not h.devel_noarch
+
+    # A real library is not header-only.
+    h = harvest(["/usr/include/foo.h", "/usr/lib64/libfoo.so.1.0", "/usr/lib64/libfoo.so"],
+                "foo")
+    assert not h.header_only
+    # Neither is a program that happens to install headers.
+    h = harvest(["/usr/include/foo.h", "/usr/bin/foo"], "foo")
+    assert not h.header_only
+
+
+def test_cmake_config_under_share_name():
+    from src2spec.files import harvest
+    h = harvest(["/usr/include/utf8cpp/utf8.h",
+                 "/usr/share/utf8cpp/cmake/utf8cppConfig.cmake",
+                 "/usr/share/utf8cpp/cmake/utf8cppTargets.cmake"], "utf8cpp")
+    assert h.header_only and h.devel_noarch
+    assert h.devel == ["%{_includedir}/%{name}/", "%{_datadir}/%{name}/"]
+
+
+def test_upstream_license_dir_removed():
+    from src2spec.files import harvest
+    h = harvest(["/usr/bin/qview", "/usr/share/licenses/qview/LICENSE"], "qView")
+    assert h.main == ["%{_bindir}/qview"]
+    assert h.install_extra == ["rm -r %{buildroot}%{_defaultlicensedir}/qview"]

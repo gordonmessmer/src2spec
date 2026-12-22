@@ -80,6 +80,10 @@ class Harvest:
     buildrequires: list[str] = field(default_factory=list)
     check_lines: list[str] = field(default_factory=list)     # appended to %check
     scriptlets: dict[str, list[str]] = field(default_factory=dict)  # %post etc.
+    # Header-only library: everything goes to -devel (Provides: %{name}-static),
+    # no base package; -devel can be noarch when nothing lands in %{_libdir}.
+    header_only: bool = False
+    devel_noarch: bool = False
 
 
 def macroize(path: str, name: str | None = None) -> str:
@@ -109,6 +113,10 @@ def _is_devel(path: str, solib_stems: set[str]) -> bool:
     if p.suffix == ".pc" and p.parent.name == "pkgconfig":
         return True
     if re.match(r"^/usr/(lib64/|lib/|share/|)cmake/", path):
+        return True
+    # CMake package files in the other places find_package() searches, e.g.
+    # /usr/share/<name>/cmake/<Name>Config.cmake.
+    if re.match(r"^/usr/(lib64|lib|share)/[^/]+/cmake/[^/]+\.cmake$", path):
         return True
     if path.startswith(("/usr/share/aclocal/", "/usr/share/gir-1.0/",
                         "/usr/share/vala/vapi/")):
@@ -188,6 +196,14 @@ def harvest(paths: list[str], name: str) -> Harvest:
             h.notes.append(f"removed static library {path} (Fedora discourages static "
                            "libraries; add a -static subpackage if it is needed)")
             continue
+        if (m := re.match(r"^/usr/share/licenses/([^/]+)/", path)):
+            # %license already installs license files there.
+            line = f"rm -r %{{buildroot}}%{{_defaultlicensedir}}/{m[1]}"
+            if line not in h.install_extra:
+                h.install_extra.append(line)
+                h.notes.append(f"upstream installs license files in {m[0]}; removed in "
+                               "%install, since %license handles them")
+            continue
         if path == "/usr/share/info/dir":
             h.install_extra.append("rm -f %{buildroot}%{_infodir}/dir")
             continue
@@ -255,7 +271,36 @@ def harvest(paths: list[str], name: str) -> Harvest:
 
     h.main = sorted(_collapse_man(list(main_entries)), key=_sort_key)
     h.devel = sorted(_collapse_man(list(devel_entries)), key=_sort_key)
+    _classify_header_only(h)
     return h
+
+
+def _classify_header_only(h: Harvest) -> None:
+    """Headers (plus pkg-config/CMake files and docs) and nothing else.
+
+    Fedora treats header-only libraries like static libraries: everything goes
+    in -devel, which Provides %{name}-static, and the base package has no
+    %files (https://docs.fedoraproject.org/en-US/packaging-guidelines/
+    #_packaging_header_only_libraries).
+    """
+    docs = [e for e in h.main
+            if e.startswith(("%{_pkgdocdir}", "%{_docdir}", "%{_defaultdocdir}"))]
+    if len(docs) != len(h.main) or h.lang_domains or h.scriptlets:
+        return
+    if not any(e.startswith("%{_includedir}") for e in h.devel):
+        return
+    if any(".so" in e for e in h.devel):
+        return
+    h.header_only = True
+    h.devel = sorted(h.devel + docs, key=_sort_key)
+    h.main = []
+    h.devel_noarch = not any(e.startswith("%{_libdir}") for e in h.devel)
+    h.notes.append("header-only library: all files go to %{name}-devel, which provides "
+                   "%{name}-static; there is no base package")
+    if not h.devel_noarch:
+        h.notes.append("-devel installs files in %{_libdir} (pkg-config/CMake files), so "
+                       "it can't be noarch; if upstream allows it, install them under "
+                       "%{_datadir} instead")
 
 
 _MAN_ENTRY_RE = re.compile(r"^%\{_mandir\}/man(\w+)/(.+)\.\1\*$")

@@ -143,3 +143,14 @@ def test_gpl2_text_mentioning_library_gpl():
     assert identify_text(gpl2) == ("GPL-2.0-only", True)
     lgpl = "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999\n" + "x " * 300
     assert identify_text(lgpl) == ("LGPL-2.1-only", True)
+
+
+def test_license_symlink_resolved(tmp_path):
+    import os
+    from src2spec.detect.license import detect_licenses, find_license_files
+    (tmp_path / "LICENSES").mkdir()
+    (tmp_path / "LICENSES" / "MIT.txt").write_text(
+        "Permission is hereby granted, free of charge, to any person obtaining a copy\n")
+    os.symlink("LICENSES/MIT.txt", tmp_path / "LICENSE")
+    assert find_license_files(tmp_path) == ["LICENSES/MIT.txt"]
+    assert [m.spdx for m in detect_licenses(tmp_path)] == ["MIT"]
