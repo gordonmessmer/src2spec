@@ -40,8 +40,8 @@ src2spec/
     metadata.py     # name, version, summary, description, URL
     license.py      # SPDX detection (validation vs fedora-license-data: M2)
     buildsys/       # one plugin per build system: score + facts
-    registry.py     # PyPI/crates.io/Go/CPAN detection (M6)
-    fedora.py       # already-packaged / pending-review checks (M6)
+    registry.py     # PyPI/crates.io/Go/CPAN/RubyGems/CRAN detection + handoff (M6)
+    fedora.py       # already-packaged / retired / pending-review checks (M6)
   deps/             # build-file -> BuildRequires, header -> package (M3)
   spec/
     templates/      # Jinja templates per build system
@@ -86,7 +86,7 @@ src2spec/
 | **M3** ✅ | BR inference + failure-log loop | 5+-dependency project from URL to successful build interactively |
 | **M4** ✅ | `-static` handling, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
 | **M5** ✅ | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
-| **M6** | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
+| **M6** ✅ | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
 | **M7** | Other non-registry build systems: qmake, SCons, waf, Zig, plain scripts, header-only libraries | |
 | **M8** | Non-interactive/CI polish, EPEL targets, package src2spec itself, docs | |
 
@@ -105,8 +105,12 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
   `-DWITH_FOO=OFF` (option()).
 - Prune BuildRequires that configure probed but didn't use (tmux's ncurses
   alternatives) by comparing config.log / root.log after a successful build.
-- Projects that need dependencies Fedora has retired (the_silver_searcher needs
-  pcre1) can only be reported, not fixed.
+- Projects that need dependencies Fedora has retired can only be reported, not
+  fixed. (the_silver_searcher's last release needs pcre1; Fedora packages a newer
+  snapshot, which the M6 already-packaged check now points at.)
+- Registry handoff for C projects that also publish Python bindings from the
+  same repository: the PyPI match stops `-y` runs; consider preferring the
+  native build system when one is detected with high confidence.
 
 ## Review loop (M5)
 
@@ -119,6 +123,25 @@ rpmlint has nothing left to fix, `fedora-review --prebuilt` runs and its
 failed checks are reported. `src2spec review DIR` re-runs this on the last
 successful build. `src2spec new` resumes an interrupted session (answers
 already given are kept) until the spec is written.
+
+## Registry handoff and Fedora checks (M6)
+
+After detection, `detect/registry.py` looks for registry metadata (pyproject /
+setup.cfg / setup.py, Cargo.toml, go.mod, META.json / Makefile.PL / dist.ini,
+*.gemspec, R DESCRIPTION) and asks the registry whether the project exists.
+A match whose registry metadata points at the same repository is a handoff:
+interactively, src2spec offers to run pyp2spec / rust2rpm / go2rpm / cpanspec
+/ gem2rpm / R2rpm in the output directory; with `-y` it prints the command and
+stops (exit 1). Name-only matches are just a note. It also reports whether
+Fedora already has the package under the generator's naming scheme
+(python-*, rust-*, golang-* as go2rpm names them, ...).
+
+Once the name is confirmed, `detect/fedora.py` checks for a Rawhide package
+with the same upstream URL (`dnf repoquery`), dist-git repositories for name
+variants (active or retired via `dead.package`), and open Bugzilla review
+requests. Interactively, an existing package or review asks before continuing
+(default no); `-y` warns and continues. `--no-registry-check` and
+`--no-fedora-check` skip these; all lookups degrade to "unknown" offline.
 
 ## Testing
 

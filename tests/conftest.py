@@ -3,6 +3,15 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    """Unit tests never touch the network: stub the registry and Fedora lookups."""
+    from src2spec import cli
+    from src2spec.detect.fedora import FedoraStatus
+    monkeypatch.setattr(cli, "find_registry_matches", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "check_fedora", lambda *a, **k: FedoraStatus())
+
+
 @pytest.fixture
 def meson_tree(tmp_path: Path) -> Path:
     tree = tmp_path / "hello-1.2.3"

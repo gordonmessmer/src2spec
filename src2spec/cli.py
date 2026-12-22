@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -13,6 +14,8 @@ from . import __version__, licenses
 from .acquire import (Acquired, AcquireError, acquire, expand, is_archive_name,
                       repo_name_from_url, source_filename, _name_from_archive)
 from .detect import metadata
+from .detect.fedora import check_fedora
+from .detect.registry import find_registry_matches
 from .detect.buildsys import available_names, detect_build_systems
 from .files import harvest
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
@@ -88,6 +91,12 @@ def build_parser() -> argparse.ArgumentParser:
                            "instead of rpmautospec")
     mode.add_argument("--no-build", action="store_true",
                       help="only write the spec; don't run mock")
+    mode.add_argument("--no-registry-check", action="store_true",
+                      help="don't look for the project on PyPI, crates.io, etc. "
+                           "(where a dedicated Fedora spec generator would fit better)")
+    mode.add_argument("--no-fedora-check", action="store_true",
+                      help="don't check whether Fedora already has this package or an "
+                           "open review request for it")
     _add_build_args(mode)
     new.set_defaults(func=cmd_new)
 
@@ -207,13 +216,29 @@ def cmd_new(args: argparse.Namespace) -> int:
     _check_version_agreement(facts, detections, acq)
     _check_name_agreement(facts, acq)
     session.mark_done("detect")
+    prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
+
+    # 2b. Would a registry-specific generator fit better?
+    if not args.no_registry_check and session.data.get("registry_choice") != "continue":
+        rc = _registry_handoff(session, acq, tree, prompter, args)
+        if rc is not None:
+            return rc
 
     # 3. Confirm (answers are saved even if interrupted, for resuming)
-    prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
+    def fedora_check(name: str) -> bool:
+        if args.no_fedora_check or session.data.get("fedora_ack") == name:
+            return True
+        if not _fedora_check(name, facts.value("url") or acq.project_url, prompter):
+            return False
+        session.data["fedora_ack"] = name
+        return True
     try:
-        det = _confirm(facts, prompter, detections)
+        det = _confirm(facts, prompter, detections, fedora_check)
     finally:
         session.save()
+    if det is None:
+        log("Stopped; no spec written.")
+        return 0
     session.mark_done("confirm")
 
     # 4. Render
@@ -238,7 +263,76 @@ def cmd_new(args: argparse.Namespace) -> int:
     return run_build(session, prompter, args)
 
 
-def _confirm(facts, prompter: Prompter, detections):
+def _registry_handoff(session: Session, acq: Acquired, tree: Path, prompter: Prompter,
+                      args) -> int | None:
+    """Offer a registry generator; return an exit code to stop, None to continue."""
+    matches = find_registry_matches(tree, acq.project_url, acq.version,
+                                    autospec=not args.no_autospec)
+    strong = [m for m in matches if m.same_repo]
+    for m in matches:
+        if not m.same_repo:
+            log(f"  note: {m.registry} has a project named {m.name!r} ({m.registry_url}), "
+                "but its metadata doesn't point at this repository; it may be unrelated")
+    if not strong:
+        return None
+    m = strong[0]
+    cmd = " ".join(m.command)
+    log(f"\nThis project is published on {m.registry} as {m.name!r} ({m.registry_url}).")
+    log(f"Fedora packages it with {m.tool}, which knows that ecosystem's conventions:")
+    log(f"  {cmd}")
+    if m.latest and acq.version and m.latest != acq.version:
+        log(f"  ({m.registry}'s latest version is {m.latest}; src2spec found {acq.version})")
+    if not args.no_fedora_check and m.fedora_name:
+        status = check_fedora(m.fedora_name, acq.project_url)
+        for line in status.describe():
+            log(f"  note: {line}")
+    installed = shutil.which(m.tool) is not None
+    if not installed:
+        log(f"  {m.tool} is not installed: sudo dnf install {m.tool_package}")
+    if not prompter.interactive:
+        log("Not writing a spec with src2spec; use the command above, or pass "
+            "--no-registry-check to continue anyway.")
+        return 1
+    options = ([("r", f"run {m.tool} now, in {session.outdir}")] if installed else []) + \
+        [("c", "continue with src2spec anyway"), ("q", "quit")]
+    choice = prompter.choose("What would you like to do?", options,
+                             default="r" if installed else "q")
+    if choice == "c":
+        session.data["registry_choice"] = "continue"
+        session.save()
+        return None
+    if choice == "q":
+        return 0
+    session.outdir.mkdir(parents=True, exist_ok=True)
+    log(f"Running: {cmd}")
+    rc = subprocess.run(m.command, cwd=session.outdir).returncode
+    session.data["registry_choice"] = f"ran {m.tool} (exit {rc})"
+    session.save()
+    if rc == 0:
+        log(f"\n{m.tool} finished; its output is in {session.outdir}.")
+    else:
+        log(f"\n{m.tool} exited with status {rc}.")
+    return rc
+
+
+def _fedora_check(name: str, project_url: str | None, prompter: Prompter) -> bool:
+    """Warn if Fedora has (or is reviewing) this package; False to stop."""
+    log("  Checking Fedora for an existing package or review request...")
+    status = check_fedora(name, project_url)
+    if not status.anything:
+        return True
+    for line in status.describe():
+        log(f"  warning: {line}")
+    if not (status.packaged or status.reviews):
+        return True          # only retired: worth knowing, not a reason to stop
+    if not prompter.interactive:
+        log("  continuing because of --non-interactive")
+        return True
+    return prompter.yes_no("Continue writing a new spec anyway?", default=False)
+
+
+def _confirm(facts, prompter: Prompter, detections, fedora_check=None):
+    """Confirm facts; returns the chosen Detection, or None if the user stopped."""
     log("\nPackage information:")
     detected = [d.name for d in detections]
     build_system = prompter.confirm_fact(
@@ -252,6 +346,8 @@ def _confirm(facts, prompter: Prompter, detections):
     if build_system == "python":
         _confirm_python_layout(facts, prompter, det)
     name = prompter.confirm_fact(facts, "name", "Name", validate=_validate_name)
+    if fedora_check is not None and not fedora_check(name):
+        return None
     prompter.confirm_fact(facts, "version", "Version", validate=_validate_version)
     summary = prompter.confirm_fact(facts, "summary", "Summary",
                                     validate=_validate_summary)
