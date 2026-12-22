@@ -83,15 +83,19 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str,
         lang_files = []
         for domain in h.lang_domains:
             macro = "%{name}" if domain == name else domain
-            install_lines.append(f"%find_lang {macro}")
+            gnome = " --with-gnome" if domain in h.gnome_help else ""
+            install_lines.append(f"%find_lang {macro}{gnome}")
             lang_files.append(f"{macro}.lang")
         if install_lines:
             idx = _find(secs, "install")
             if idx is None:
                 raise ValueError("spec has no %install section")
             body = _body(secs[idx])
+            for i, ln in enumerate(body):
+                if ln + " --with-gnome" in install_lines:
+                    body[i] = ln + " --with-gnome"
             new = [ln for ln in install_lines if ln not in body]
-            if new:
+            if new or body != _body(secs[idx]):
                 secs[idx] = _section("install", secs[idx].options,
                                      body + new + [""])
                 changes += [f"%install: {ln}" for ln in new]
@@ -138,7 +142,41 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str,
                 data, added = _with_entries(secs[didx], h.devel)
                 secs[didx] = _section("files", secs[didx].options, data=data + [""])
                 changes += [f"%files devel: {e}" for e in added]
+
+        # %check validation (desktop files, AppStream metadata)
+        if h.check_lines:
+            idx = _find(secs, "check")
+            if idx is None:
+                first_files = min(i for i, x in enumerate(secs) if _parse_id(x)[0] == "files")
+                pos = next((i for i in range(first_files) if _parse_id(secs[i])[0]
+                            in ("post", "preun", "postun")), first_files)
+                secs.insert(pos, _section("check", None, []))
+                idx = pos
+            body = _body(secs[idx])
+            new = [ln for ln in h.check_lines if ln not in body]
+            if new:
+                secs[idx] = _section("check", secs[idx].options, body + new + [""])
+                changes += [f"%check: {ln}" for ln in new]
+
+        # Scriptlets, placed before the first %files section in Fedora's usual order.
+        for name_ in ("post", "preun", "postun"):
+            lines = h.scriptlets.get(name_)
+            if not lines:
+                continue
+            idx = _find(secs, name_)
+            if idx is None:
+                first_files = min(i for i, x in enumerate(secs) if _parse_id(x)[0] == "files")
+                secs.insert(first_files, _section(name_, None, []))
+                idx = first_files
+            body = _body(secs[idx])
+            new = [ln for ln in lines if ln not in body]
+            if new:
+                secs[idx] = _section(name_, secs[idx].options, body + new + [""])
+                changes += [f"%{name_}: {ln}" for ln in new]
     spec.save()
+    if h.buildrequires:
+        changes += [f"BuildRequires: {b}" for b in add_buildrequires(spec_path,
+                                                                     h.buildrequires)]
     return changes
 
 
@@ -220,3 +258,125 @@ def add_meson_args(spec_path: Path, args: list[str]) -> list[str]:
             spec_path.write_text("".join(lines))
             return new
     return []
+
+
+def _rewrite_check(spec_path: Path, transform) -> bool:
+    """Apply transform(lines) -> lines to the %check body; True if changed."""
+    spec = Specfile(str(spec_path), autosave=False)
+    changed = False
+    with spec.sections() as secs:
+        idx = _find(secs, "check")
+        if idx is None:
+            return False
+        body = _body(secs[idx])
+        new = transform(list(body))
+        if new != body:
+            secs[idx] = _section("check", secs[idx].options, new + [""])
+            changed = True
+    if changed:
+        spec.save()
+    return changed
+
+
+def _comment(reason: str) -> list[str]:
+    import textwrap
+    return ["# " + ln for ln in textwrap.wrap(reason, 76)]
+
+
+def _ere_escape(s: str) -> str:
+    import re
+    return re.sub(r"([.\\\[\]()*+?^$|{}])", r"\\\1", s)
+
+
+def skip_tests(spec_path: Path, framework: str, names: list[str], reason: str) -> bool:
+    """Exclude specific tests (ctest/pytest), with a justification comment."""
+    import re
+    if framework == "ctest":
+        regex = "^(" + "|".join(_ere_escape(n) for n in names) + ")$"
+        def t(lines):
+            out = []
+            for ln in lines:
+                if re.match(r"^%ctest\b", ln) and "--exclude-regex" not in ln:
+                    out += _comment(reason)
+                    ln = f"{ln} --exclude-regex '{regex}'"
+                out.append(ln)
+            return out
+    elif framework == "pytest":
+        funcs = list(dict.fromkeys(re.sub(r"\[.*\]$", "", n.rsplit("::", 1)[-1])
+                                   for n in names))
+        expr = " and ".join(f"not {f}" for f in funcs)
+        def t(lines):
+            out = []
+            for ln in lines:
+                if re.match(r"^%pytest\b", ln) and " -k " not in ln:
+                    out += _comment(reason)
+                    ln = f"{ln} -k '{expr}'"
+                out.append(ln)
+            return out
+    else:
+        return False
+    return _rewrite_check(spec_path, t)
+
+
+_TEST_CMD = (r"^(%meson_test|%ctest|%pytest|"
+             r"(%make_build|%\{make_build\}|make)(\s+\S+=\S+)*\s+(check|test|tests))(\s|$)")
+
+
+def ignore_test_failures(spec_path: Path, reason: str) -> bool:
+    """Append '|| :' to the test command, with a justification comment."""
+    import re
+    def t(lines):
+        out = []
+        for ln in lines:
+            if re.match(_TEST_CMD, ln) and not ln.rstrip().endswith("|| :"):
+                out += _comment(reason)
+                ln = f"{ln} || :"
+            out.append(ln)
+        return out
+    return _rewrite_check(spec_path, t)
+
+
+def disable_tests(spec_path: Path, reason: str) -> bool:
+    """Comment out the test command, keeping the section and a justification."""
+    import re
+    def t(lines):
+        out = []
+        for ln in lines:
+            if re.match(_TEST_CMD, ln):
+                out += _comment(reason)
+                ln = "#" + ln
+            out.append(ln)
+        return out
+    return _rewrite_check(spec_path, t)
+
+
+def relative_docs(spec_path: Path) -> list[str]:
+    """Files named in relative `%doc` lines (not absolute or macro paths)."""
+    out = []
+    for ln in spec_path.read_text().splitlines():
+        if ln.startswith("%doc "):
+            out += [w for w in ln.split()[1:] if not w.startswith(("/", "%"))]
+    return out
+
+
+def move_docs_to_install(spec_path: Path, keep: list[str]) -> bool:
+    """Replace relative %doc lines with an install into %{_pkgdocdir}.
+
+    A relative %doc makes rpmbuild wipe %{_pkgdocdir} first, which silently
+    discards documentation installed by the upstream build system.
+    """
+    import re
+    text = spec_path.read_text()
+    lines = text.splitlines(keepends=True)
+    lines = [ln for ln in lines
+             if not (ln.startswith("%doc ") and
+                     all(not w.startswith(("/", "%")) for w in ln.split()[1:]))]
+    new = "".join(lines)
+    if keep:
+        cmd = f"install -Dpm 0644 -t %{{buildroot}}%{{_pkgdocdir}} {' '.join(keep)}\n"
+        new = re.sub(r"(?ms)(^%install\n.*?)(\n(?=%\w))", lambda m: m[1] + cmd + m[2],
+                     new, count=1)
+    if new == text:
+        return False
+    spec_path.write_text(new)
+    return True

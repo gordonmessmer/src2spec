@@ -19,6 +19,10 @@ DIR_VARIABLES = {
     "DATADIR": "%{_datadir}", "datadir": "%{_datadir}",
     "MANDIR": "%{_mandir}", "mandir": "%{_mandir}",
     "SYSCONFDIR": "%{_sysconfdir}", "sysconfdir": "%{_sysconfdir}",
+    "SYSTEMDUNITDIR": "%{_unitdir}", "SYSTEMD_UNIT_DIR": "%{_unitdir}",
+    "UNITDIR": "%{_unitdir}", "systemdunitdir": "%{_unitdir}",
+    "systemdsystemunitdir": "%{_unitdir}", "SYSTEMDUSERUNITDIR": "%{_userunitdir}",
+    "systemduserunitdir": "%{_userunitdir}",
 }
 
 
@@ -45,6 +49,9 @@ class MakeDetector(Detector):
                 if var.islower() and var.upper() in defined:
                     continue
                 args.append(f"{var}={macro}")
+        # Versions computed with `git describe` fail in a tarball build.
+        if re.search(r"(?m)^\s*VERSION\s*[:?]?=.*\bgit\b.*\bdescribe\b", text):
+            args.insert(0, "VERSION=%{version}")
         det.extra["make_vars"] = args
         det.extra["destdir"] = bool(re.search(r"\$[({]DESTDIR[)}]", text))
         targets = set(re.findall(r"(?m)^([A-Za-z0-9_.-]+)\s*:(?!=)", text))
@@ -66,5 +73,8 @@ class MakeDetector(Detector):
 
         langs = languages_from_sources(tree)
         det.buildrequires = ["make"] + [TOOLCHAIN_BR[lang] for lang in langs]
+        # %{_unitdir}/%{_userunitdir} are defined by systemd-rpm-macros.
+        if any("unitdir}" in a for a in args):
+            det.buildrequires.append("systemd-rpm-macros")
         det.arch_independent = not langs
         return det

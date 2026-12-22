@@ -165,9 +165,15 @@ class CMakeDetector(Detector):
             re.search(r"set\s*\(\s*\w*(LIB|CMAKE)\w*DIR\w*\s+\"?(lib|cmake|lib/cmake)\"?\s*\)",
                       all_text, re.I)
         if hardcoded and "GNUInstallDirs" not in all_text:
-            det.score -= 15
-            det.notes.append("CMake install rules hard-code 'lib' instead of using "
-                             "GNUInstallDirs; files may land in /usr/lib")
+            overrides = _overridable_dirs(all_text)
+            if overrides:
+                det.extra["cmake_args"] += overrides
+                det.notes.append("CMake hard-codes 'lib' install dirs; overriding with "
+                                 + " ".join(overrides))
+            else:
+                det.score -= 15
+                det.notes.append("CMake install rules hard-code 'lib' instead of using "
+                                 "GNUInstallDirs; files may land in /usr/lib")
 
         det.buildrequires = list(dict.fromkeys(brs))
         det.arch_independent = not any(lang in TOOLCHAIN_BR or lang == "nasm"
@@ -234,3 +240,24 @@ def _find_names(args: list[str]) -> list[str]:
     names = [n.removeprefix("lib") if not n.endswith((".h", ".hpp")) else n
              for n in out if _literal(n) and n not in _FIND_KEYWORDS]
     return list(dict.fromkeys(names))
+
+
+_DIR_VALUES = {"lib": "%{_libdir}", "cmake": "%{_libdir}/cmake/%{name}",
+               "lib/cmake": "%{_libdir}/cmake"}
+
+
+def _overridable_dirs(text: str) -> list[str]:
+    """-DVAR=... for install-dir variables that a -D on the command line can set.
+
+    Matches `set(VAR lib CACHE ...)` and `if(NOT DEFINED VAR) set(VAR lib)`.
+    """
+    args = []
+    for m in re.finditer(r"set\s*\(\s*(\w*(?:LIB|CMAKE)\w*DIR\w*)\s+\"?(lib|cmake|lib/cmake)"
+                         r"\"?(\s+CACHE\b)?", text, re.I):
+        var, value, cache = m[1], m[2], m[3]
+        guarded = re.search(rf"if\s*\(\s*NOT\s+DEFINED\s+{var}\s*\)", text, re.I)
+        if cache or guarded:
+            arg = f"-D{var}={_DIR_VALUES[value]}"
+            if arg not in args:
+                args.append(arg)
+    return args

@@ -39,7 +39,8 @@ _PROGRAM_PACKAGES = {"aclocal": "automake", "automake": "automake",
                      "libtoolize": "libtool", "autopoint": "gettext-devel",
                      "gtkdocize": "gtk-doc", "intltoolize": "intltool",
                      "makeinfo": "texinfo", "pkg-config": "pkgconfig",
-                     "ninja": "ninja-build", "yacc": "byacc", "lex": "flex"}
+                     "ninja": "ninja-build", "yacc": "byacc", "lex": "flex",
+                     "go": "golang"}
 
 # (regex, function(match) -> Want | None)
 _RULES: list[tuple[re.Pattern, callable]] = []
@@ -110,6 +111,7 @@ def _ldlib(m):
 @rule(r"(?:^|\s|/)([\w.+-]+): command not found$", re.M)
 @rule(r"(?:^|/)(?:sh|dash): \d+: ([\w.+-]+): not found$", re.M)
 @rule(r"env: '([^']+)': No such file or directory")
+@rule(r"(?m)^make(?:\[\d+\])?: ([\w.+-]+): (?:No such file or directory|Command not found)$")
 @rule(r"Can't exec \"([\w.+-]+)\"")
 @rule(r"autoreconf: failed to run ([\w.+-]+)")
 def _program(m):
@@ -178,6 +180,21 @@ def _configure_context(log: str) -> list[tuple[int, Finding]]:
     return out
 
 
+def _failure_ignored(log: str, start: int, end: int, prog: str) -> bool:
+    """True if the build carried on past this missing tool on purpose.
+
+    make prints 'Error N (ignored)' for '-'-prefixed recipe lines, and make
+    echoes recipe lines like 'cppcheck -q . || echo "skipping"' before running
+    them; neither failure is a real missing build dependency.
+    """
+    after = log[end:].split("\n", 4)[:4]
+    if any(re.search(r"Error \d+ \(ignored\)", ln) for ln in after):
+        return True
+    before = log[:start].rsplit("\n", 6)[-6:]
+    recipe = re.compile(rf"^-?{re.escape(prog)}\b.*(\|\||;\s*true\b)")
+    return any(recipe.match(ln.strip()) for ln in before)
+
+
 def analyze(log: str) -> list[Finding]:
     """Findings in order of appearance, de-duplicated by Want."""
     found: dict[Want, Finding] = {}
@@ -187,9 +204,59 @@ def analyze(log: str) -> list[Finding]:
             want = fn(m)
             if want is None:
                 continue
+            if want.origin == "missing tool" and _failure_ignored(
+                    log, m.start(), m.end(), m[1].rsplit("/", 1)[-1]):
+                continue
             line = log[log.rfind("\n", 0, m.start()) + 1: log.find("\n", m.end())
                        if log.find("\n", m.end()) != -1 else len(log)]
             positioned.append((m.start(), Finding(want, line.strip())))
     for _, finding in sorted(positioned, key=lambda x: x[0]):
         found.setdefault(finding.want, finding)
     return list(found.values())
+
+
+_NETWORK_ERRORS = re.compile(
+    r"(?m)^.*(?:dial tcp|Could not resolve host|Temporary failure in name resolution|"
+    r"Name or service not known|getaddrinfo failed|Network is unreachable|"
+    r"nodename nor servname provided|ENOTFOUND|ConnectionRefusedError: .*Errno 111).*$")
+
+
+def network_failure(log: str) -> str | None:
+    """The log line showing a test tried to use the network, if any.
+
+    Only the %check section is searched: builds never have network access
+    in mock or Koji, so such tests can't pass there.
+    """
+    start = log.rfind("Executing(%check)")
+    if start == -1:
+        return None
+    m = _NETWORK_ERRORS.search(log, start)
+    return m[0].strip() if m else None
+
+
+@dataclass
+class TestFailures:
+    framework: str          # "meson" | "ctest" | "automake" | "pytest"
+    names: list[str]
+
+
+def failed_tests(log: str) -> TestFailures | None:
+    """Names of failing tests from the %check output, if recognisable."""
+    if "The following tests FAILED:" in log:
+        tail = log.split("The following tests FAILED:", 1)[1]
+        names = re.findall(r"(?m)^\s+\d+ - (.+?) \((?:Failed|Timeout|SEGFAULT|"
+                           r"Subprocess aborted|Not Run|Exception|Child aborted)\)", tail)
+        if names:
+            return TestFailures("ctest", list(dict.fromkeys(names)))
+    if "Summary of Failures:" in log:
+        tail = log.split("Summary of Failures:", 1)[1]
+        names = re.findall(r"(?m)^\s*\d+/\d+\s+(.+?)\s+(?:FAIL|TIMEOUT|ERROR)\s", tail)
+        if names:
+            return TestFailures("meson", list(dict.fromkeys(names)))
+    names = re.findall(r"(?m)^FAILED (\S+?)(?:\s+-\s.*)?$", log)
+    if names:
+        return TestFailures("pytest", list(dict.fromkeys(names)))
+    names = re.findall(r"(?m)^(?:FAIL|ERROR): (\S+)", log)
+    if names:
+        return TestFailures("automake", list(dict.fromkeys(names)))
+    return None

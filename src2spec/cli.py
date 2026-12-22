@@ -17,10 +17,11 @@ from .detect.buildsys import available_names, detect_build_systems
 from .files import harvest
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
-from .logparse import analyze
+from .logparse import analyze, failed_tests, network_failure
 from .resolve import Resolver, resolve_want
 from .spec.edit import (add_buildrequires, add_meson_args, apply_harvest,
-                        buildrequires,
+                        buildrequires, disable_tests, ignore_test_failures,
+                        skip_tests,
                         has_check, remove_buildrequires, remove_todo)
 from .spec.render import SpecContext, default_packager, render
 from .state import Confidence as C
@@ -268,10 +269,14 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
                               nocheck=True)
         _record(session, result, nocheck=True)
         if result.outcome is Outcome.SUCCESS:
+            if _fix_doc_conflict(result, spec):
+                log("Rebuilding to collect the documentation.")
+                continue
             log("Build succeeded.")
             remove_todo(spec)
             break
         if result.outcome is Outcome.UNPACKAGED:
+            _fix_doc_conflict(result, spec)
             h = harvest(result.unpackaged, name)
             log(f"\n{len(result.unpackaged)} installed file(s) are not in %files. "
                 "Proposed changes:")
@@ -318,14 +323,79 @@ def run_build(session: Session, prompter: Prompter, *, root: str,
         log("The spec has no %check section; consider adding tests.")
         return _report_success(result)
     log("Running the build again with %check.")
-    result = runner.build(spec, session.sources_dir, _next_resultdir(session))
-    _record(session, result, nocheck=False)
-    if result.outcome is not Outcome.SUCCESS:
+    tree = Path(session.data["acquired"]["tree"])
+    for _ in range(max_iterations):
+        result = runner.build(spec, session.sources_dir, _next_resultdir(session))
+        _record(session, result, nocheck=False)
+        if result.outcome is Outcome.SUCCESS:
+            return _report_success(result)
         log("\n%check failed. Last lines of the log:\n")
         log(result.log_tail())
         log(f"\nFull logs: {result.resultdir}")
-        return 1
-    return _report_success(result)
+        if _suggest_from_log(result, spec, tree, resolver, prompter, tried):
+            session.save()
+            continue
+        if not _handle_test_failures(result, spec, prompter):
+            return 1
+        log("Rebuilding with %check.")
+    log(f"Giving up after {max_iterations} builds; see {result.resultdir}")
+    return 1
+
+
+def _handle_test_failures(result, spec: Path, prompter: Prompter) -> bool:
+    """Offer to skip/ignore/disable failing tests; True if the spec was changed."""
+    text = result.build_log.read_text(errors="replace") if result.build_log.is_file() else ""
+    failures = failed_tests(text)
+    if failures is None:
+        return _handle_network_tests(text, spec, prompter)
+    shown = failures.names[:15]
+    log(f"\n{len(failures.names)} {failures.framework} test(s) failed:")
+    for n in shown:
+        log(f"  {n}")
+    if len(failures.names) > len(shown):
+        log(f"  ... and {len(failures.names) - len(shown)} more")
+    options = []
+    if failures.framework in ("ctest", "pytest"):
+        options.append(("s", "skip only these tests"))
+    options += [("i", "run the tests but ignore failures"),
+                ("d", "disable the tests"),
+                ("n", "leave the spec unchanged")]
+    choice = prompter.choose("How should the spec handle these failures? Fedora "
+                             "reviewers expect a justification for any of them.",
+                             options, default="n")
+    if choice == "n":
+        return False
+    reason = None
+    while not reason:
+        reason = prompter.ask_text("Justification (goes into a spec comment)")
+        if reason is None and not prompter.interactive:
+            return False
+    if choice == "s":
+        return skip_tests(spec, failures.framework, failures.names, reason)
+    if choice == "i":
+        return ignore_test_failures(spec, reason)
+    return disable_tests(spec, reason)
+
+
+def _handle_network_tests(text: str, spec: Path, prompter: Prompter) -> bool:
+    evidence = network_failure(text)
+    if evidence is None:
+        return False
+    log("\nThe tests try to use the network, which Fedora builds don't allow:")
+    log(f"  {evidence}")
+    choice = prompter.choose("How should the spec handle this?",
+                             [("d", "disable the tests"),
+                              ("n", "leave the spec unchanged (patch the tests yourself)")],
+                             default="d")
+    if choice == "n":
+        return False
+    reason = (prompter.ask_text("Justification [tests require network access]")
+              or "tests require network access")
+    if disable_tests(spec, reason):
+        log(f"Disabled %check: {reason}")
+        return True
+    log("Could not find the test command in %check; edit the spec by hand.")
+    return False
 
 
 def _suggest_from_log(result, spec: Path, tree: Path, resolver: Resolver,
@@ -386,11 +456,31 @@ def _disable_from_log(spec: Path, tree: Path, unavailable: list[tuple[str, str]]
     return False
 
 
+def _fix_doc_conflict(result, spec: Path) -> bool:
+    """Upstream installs docs into %{_pkgdocdir} and the spec uses relative %doc."""
+    from .mock import upstream_doc_installs
+    from .spec.edit import move_docs_to_install, relative_docs
+    log_text = result.build_log.read_text(errors="replace") if result.build_log.is_file() else ""
+    installed = upstream_doc_installs(log_text)
+    rel = relative_docs(spec)
+    if not installed or not rel:
+        return False
+    keep = [d for d in rel if d.rsplit("/", 1)[-1] not in installed]
+    if move_docs_to_install(spec, keep):
+        log("  note: upstream installs documentation into %{_pkgdocdir}, which a relative "
+            "%doc would wipe; installing the remaining docs in %install instead")
+        return True
+    return False
+
+
 def _describe_harvest(h) -> list[str]:
-    lines = [f"%install: {ln}" for ln in h.install_extra]
+    lines = [f"BuildRequires: {b}" for b in h.buildrequires]
+    lines += [f"%install: {ln}" for ln in h.install_extra]
     lines += [f"%install: %find_lang {d}" for d in h.lang_domains]
     lines += [f"%files: {e}" for e in h.main]
     lines += [f"%files devel: {e}" for e in h.devel]
+    lines += [f"%check: {ln}" for ln in h.check_lines]
+    lines += [f"%{sec}: {ln}" for sec, lns in h.scriptlets.items() for ln in lns]
     return lines
 
 

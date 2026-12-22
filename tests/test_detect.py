@@ -133,3 +133,13 @@ def test_license_paragraph_skipped():
         "LibYAML is released under the MIT license. See the file License.\n\n"
         "LibYAML is a YAML 1.1 parser and emitter written in C.\n", "libyaml") == \
         "LibYAML is a YAML 1.1 parser and emitter written in C."
+
+
+def test_gpl2_text_mentioning_library_gpl():
+    gpl2 = ("GNU GENERAL PUBLIC LICENSE\n Version 2, June 1991\n\n" + "terms " * 200 +
+            "\nIf your program is a subroutine library, you may consider it more useful to "
+            "permit linking proprietary applications with the library. If this is what you "
+            "want to do, use the GNU Library General Public License instead of this License.\n")
+    assert identify_text(gpl2) == ("GPL-2.0-only", True)
+    lgpl = "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999\n" + "x " * 300
+    assert identify_text(lgpl) == ("LGPL-2.1-only", True)

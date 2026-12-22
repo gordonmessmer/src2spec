@@ -65,6 +65,7 @@ SHARED_DIRS = {
 _COMPRESS_RE = re.compile(r"\.(gz|bz2|xz|zst|Z)$")
 _SOLIB_RE = re.compile(r"^(?P<stem>lib.+?\.so)\.(?P<major>\d+)(?:\.[\d.]+)?$")
 _LOCALE_RE = re.compile(r"^/usr/share/locale/[^/]+/LC_MESSAGES/(?P<domain>[^/]+)\.mo$")
+_HELP_RE = re.compile(r"^/usr/share/help/[^/]+/(?P<domain>[^/]+)/")
 _ICON_RE = re.compile(r"^(/usr/share/icons/[^/]+/)(?P<size>[^/]+)(/.+)$")
 
 
@@ -73,8 +74,12 @@ class Harvest:
     main: list[str] = field(default_factory=list)
     devel: list[str] = field(default_factory=list)
     lang_domains: list[str] = field(default_factory=list)
+    gnome_help: list[str] = field(default_factory=list)       # domains with help
     install_extra: list[str] = field(default_factory=list)   # appended to %install
     notes: list[str] = field(default_factory=list)
+    buildrequires: list[str] = field(default_factory=list)
+    check_lines: list[str] = field(default_factory=list)     # appended to %check
+    scriptlets: dict[str, list[str]] = field(default_factory=dict)  # %post etc.
 
 
 def macroize(path: str, name: str | None = None) -> str:
@@ -190,9 +195,19 @@ def harvest(paths: list[str], name: str) -> Harvest:
             if m["domain"] not in h.lang_domains:
                 h.lang_domains.append(m["domain"])
             continue
+        if (m := _HELP_RE.match(path)):
+            # GNOME help is language-specific too: %find_lang --with-gnome.
+            if m["domain"] not in h.lang_domains:
+                h.lang_domains.append(m["domain"])
+            if m["domain"] not in h.gnome_help:
+                h.gnome_help.append(m["domain"])
+            continue
         if re.match(r"^/usr/lib/[^/]+\.so(\.|$)", path):
             h.notes.append(f"{path} is installed in /usr/lib; on x86_64 libraries belong in "
                            "%{_libdir} (/usr/lib64) — the build system ignores libdir")
+        if path.startswith(("/etc/systemd/system/", "/etc/systemd/user/")):
+            h.notes.append(f"{path}: packaged systemd units belong in %{{_unitdir}} / "
+                           "%{_userunitdir}; /etc/systemd is for local admin overrides")
         if path.startswith("/usr/sbin/"):
             h.notes.append(f"{path} is installed in /usr/sbin; on Rawhide %{{_sbindir}} is "
                            "/usr/bin — pass the correct sbindir to the build system")
@@ -236,10 +251,7 @@ def harvest(paths: list[str], name: str) -> Harvest:
         size_part = "*" if len(sizes) > 1 else next(iter(sizes))
         main_entries[macroize(f"{head}{size_part}{tail}", name)] = None
 
-    if any(p.startswith(("/usr/lib/systemd/system/", "/usr/lib/systemd/user/"))
-           for p in remaining):
-        h.notes.append("systemd units installed: scriptlets (%systemd_post etc.) are "
-                       "needed (handled in a later milestone)")
+    _integration(remaining, name, h)
 
     h.main = sorted(_collapse_man(list(main_entries)), key=_sort_key)
     h.devel = sorted(_collapse_man(list(devel_entries)), key=_sort_key)
@@ -265,3 +277,46 @@ def _collapse_man(entries: list[str], threshold: int = 4) -> list[str]:
             out = [e for e in out if e not in group]
             out.append(f"%{{_mandir}}/man{section}/{prefix}*.{section}*")
     return out
+
+
+_UNIT_RE = re.compile(r"^/usr/lib/systemd/(system|user)/([^/]+\.(service|socket|timer|path|"
+                      r"mount|automount|target))$")
+
+
+def _unit_name(base: str, name: str) -> str:
+    return re.sub(rf"^{re.escape(name)}(?=[@.-])", "%{name}", base)
+
+
+def _integration(paths: list[str], name: str, h: Harvest) -> None:
+    """Scriptlets and %check validation for systemd units, desktop files, metainfo."""
+    system, user = [], []
+    for p in paths:
+        if (m := _UNIT_RE.match(p)):
+            (system if m[1] == "system" else user).append(_unit_name(m[2], name))
+    if system or user:
+        h.buildrequires.append("systemd-rpm-macros")
+    post, preun, postun = [], [], []
+    if system:
+        units = " ".join(system)
+        post.append(f"%systemd_post {units}")
+        preun.append(f"%systemd_preun {units}")
+        postun.append(f"%systemd_postun_with_restart {units}")
+    if user:
+        units = " ".join(user)
+        post.append(f"%systemd_user_post {units}")
+        preun.append(f"%systemd_user_preun {units}")
+        postun.append(f"%systemd_user_postun_with_restart {units}")
+    for section, lines in (("post", post), ("preun", preun), ("postun", postun)):
+        if lines:
+            h.scriptlets[section] = lines
+
+    desktop = [p for p in paths if re.match(r"^/usr/share/applications/[^/]+\.desktop$", p)]
+    if desktop:
+        h.buildrequires.append("desktop-file-utils")
+        h.check_lines += [f"desktop-file-validate %{{buildroot}}{macroize(p, name)}"
+                          for p in desktop]
+    metainfo = [p for p in paths if re.match(r"^/usr/share/(metainfo|appdata)/[^/]+\.xml$", p)]
+    if metainfo:
+        h.buildrequires.append("libappstream-glib")
+        h.check_lines += [f"appstream-util validate-relax --nonet "
+                          f"%{{buildroot}}{macroize(p, name)}" for p in metainfo]

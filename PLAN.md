@@ -84,7 +84,7 @@ src2spec/
 | **M1** ✅ | mock runner, file-list harvest, path macroization, basic `-devel` split and `%find_lang`, `specfile`-based edits | Simple C project -> spec that builds in mock with correct `%files` |
 | **M2** ✅ | CMake, Autotools, Makefile, Python detectors; license validation | Golden-spec tests on ~10 real projects |
 | **M3** ✅ | BR inference + failure-log loop | 5+-dependency project from URL to successful build interactively |
-| **M4** | `-doc`/`-static`/header-only/plugin splits, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
+| **M4** ✅ | `-static` handling, `--with-gnome`/help, systemd/desktop/metainfo, test handling, upstream docs vs. relative `%doc` | Shared lib gets correct `-devel`; no fedora-review `[!]` on layout |
 | **M5** | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
 | **M6** | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
 | **M7** | Other non-registry build systems: qmake, SCons, waf, Zig, plain scripts, header-only libraries | |
@@ -94,20 +94,18 @@ src2spec/
 
 Found by `tests/integration/run-projects.sh`; fixed items are covered by unit tests.
 
-- M4: `%check` failures caused by missing tools (click's pager tests need `less`):
-  offer a BuildRequires or a targeted `-k 'not ...'` / `--exclude-regex` skip with a
-  justification comment.
-- M4: libraries installed to /usr/lib by build systems that ignore libdir: suggest
-  the right configure/CMake option instead of only warning.
+- Libraries installed to /usr/lib by build systems that ignore libdir: suggest
+  the right configure/Make option instead of only warning (CMake is handled).
+- `-doc` and plugin subpackage splits (deferred from M4; header-only libraries
+  are in M7).
+- When `%check` is disabled, drop BuildRequires that were only added for it
+  (earlyoom keeps `golang` after its network-dependent Go tests are disabled).
 - M5: rpmlint spelling false positives in descriptions (e.g. Wayland jargon).
 - Autotools/CMake equivalent of Meson feature disabling: map unavailable
   dependencies to `--without-foo`/`--disable-foo` (AC_ARG_WITH/AC_ARG_ENABLE) or
   `-DWITH_FOO=OFF` (option()).
 - Prune BuildRequires that configure probed but didn't use (tmux's ncurses
   alternatives) by comparing config.log / root.log after a successful build.
-- CMake projects that hard-code `lib` via `set(INSTALL_LIB_DIR lib)`: pass
-  `-DINSTALL_LIB_DIR=%{_libdir}`-style arguments instead of only lowering the score.
-- M4: systemd user units (Waybar) need `%systemd_user_post`/`_preun` scriptlets.
 - Projects that need dependencies Fedora has retired (the_silver_searcher needs
   pcre1) can only be reported, not fixed.
 

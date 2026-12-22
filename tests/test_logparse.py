@@ -123,3 +123,51 @@ def test_header_in_subdirectory():
 
 def test_pkgconf_not_found():
     assert wants("Package 'libpcre' not found\n")[0].names == ("pkgconfig(libpcre)",)
+
+
+def test_failed_tests():
+    from src2spec.logparse import failed_tests
+    ctest = ("75% tests passed, 2 tests failed out of 8\n\nThe following tests FAILED:\n"
+             "\t  3 - parser_test (Failed)\n\t  7 - net.http (Timeout)\nErrors while running CTest\n")
+    assert failed_tests(ctest).framework == "ctest"
+    assert failed_tests(ctest).names == ["parser_test", "net.http"]
+    meson = ("Summary of Failures:\n\n 3/12 waybar:clock      FAIL            0.03s   exit status 1\n"
+             " 5/12 waybar:battery    TIMEOUT        30.01s   killed by signal 15\n\nOk: 10\n")
+    assert failed_tests(meson).names == ["waybar:clock", "waybar:battery"]
+    pytest = ("FAILED tests/test_utils/test_echo.py::test_pager[test0-less] - AssertionError\n"
+              "FAILED tests/test_x.py::test_y\n")
+    f = failed_tests(pytest)
+    assert f.framework == "pytest" and len(f.names) == 2
+    assert failed_tests("PASS: a\nFAIL: t/basic.sh\nERROR: t/net.sh\n").names == \
+        ["t/basic.sh", "t/net.sh"]
+    assert failed_tests("all good\n") is None
+
+
+def test_make_missing_program():
+    assert wants("make: go: No such file or directory\nmake: *** [Makefile:95: test] Error 127\n") \
+        == [Want("capability", ("golang",), "missing tool")]
+
+
+def test_ignored_tool_failures():
+    log = ("chcon -t systemd_unit_file_t /x\n"
+           "-systemctl enable earlyoom\n"
+           "make: systemctl: No such file or directory\n"
+           "make: [Makefile:45: install] Error 127 (ignored)\n"
+           "cppcheck -q . || echo \"skipping optional cppcheck\"\n"
+           "/bin/sh: line 1: cppcheck: command not found\n"
+           "skipping optional cppcheck\n"
+           "go test -v\n"
+           "make: go: No such file or directory\n"
+           "make: *** [Makefile:95: test] Error 127\n")
+    found = [f.want for f in analyze(log)]
+    assert [w.names for w in found] == [("golang",)]
+
+
+def test_network_failure_only_in_check():
+    from src2spec.logparse import network_failure
+    build = "Executing(%build)\ncurl: (6) Could not resolve host: example.com\n"
+    assert network_failure(build) is None
+    check = build + ("Executing(%check): /bin/sh -e x\ngo test -v\n"
+                     "go: example.com/m@v1: Get \"https://proxy.golang.org/x\": dial tcp: "
+                     "lookup proxy.golang.org: connection refused\n")
+    assert "proxy.golang.org" in network_failure(check)

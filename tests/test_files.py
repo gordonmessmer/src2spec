@@ -145,3 +145,25 @@ def test_many_man_pages_and_xdg_config():
                       "%dir %{_sysconfdir}/xdg/%{name}",
                       "%config(noreplace) %{_sysconfdir}/xdg/%{name}/*",
                       "%{_mandir}/man5/%{name}*.5*"]
+
+
+def test_integration_files():
+    h = harvest(["/usr/bin/foo", "/usr/lib/systemd/system/foo.service",
+                 "/usr/lib/systemd/system/foo@.service",
+                 "/usr/lib/systemd/user/foo-agent.service",
+                 "/usr/share/applications/org.example.Foo.desktop",
+                 "/usr/share/metainfo/org.example.Foo.metainfo.xml"], "foo")
+    assert h.buildrequires == ["systemd-rpm-macros", "desktop-file-utils",
+                               "libappstream-glib"]
+    assert h.scriptlets == {
+        "post": ["%systemd_post %{name}.service %{name}@.service",
+                 "%systemd_user_post %{name}-agent.service"],
+        "preun": ["%systemd_preun %{name}.service %{name}@.service",
+                  "%systemd_user_preun %{name}-agent.service"],
+        "postun": ["%systemd_postun_with_restart %{name}.service %{name}@.service",
+                   "%systemd_user_postun_with_restart %{name}-agent.service"],
+    }
+    assert h.check_lines == [
+        "desktop-file-validate %{buildroot}%{_datadir}/applications/org.example.Foo.desktop",
+        "appstream-util validate-relax --nonet "
+        "%{buildroot}%{_metainfodir}/org.example.Foo.metainfo.xml"]

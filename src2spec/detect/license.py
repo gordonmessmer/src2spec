@@ -41,7 +41,15 @@ def identify_text(text: str) -> tuple[str, bool] | None:
         return "Apache-2.0", False
     if "mozilla public license" in t and ("version 2.0" in t or "v. 2.0" in t):
         return "MPL-2.0", False
-    if "gnu lesser general public license" in t or "gnu library general public license" in t:
+    # The GPL family mention each other in their bodies (GPLv2 suggests the
+    # Library GPL in its last paragraph), so classify by the title at the top.
+    head = t[:600]
+    if "gnu affero general public license" in head:
+        t = head + " " + t   # fall through to the AGPL check below
+    elif "gnu general public license" in head and "lesser" not in head and \
+            "library" not in head:
+        return ("GPL-3.0-only", True) if "version 3" in head else ("GPL-2.0-only", True)
+    if "gnu lesser general public license" in head or "gnu library general public license" in head:
         if "version 3" in t:
             return "LGPL-3.0-only", True
         if "version 2.1" in t:

@@ -12,5 +12,5 @@ install -Dpm 0755 -t %{buildroot}%{_bindir} {{ name }}
 {%- endif %}
 {%- endblock %}
 {% block check %}
-%make_build {{ bs.test_target }}
+%make_build{{ make_args }} {{ bs.test_target }}
 {%- endblock %}

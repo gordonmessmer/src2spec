@@ -152,3 +152,19 @@ class MockRunner:
                            returncode=proc.returncode, unpackaged=unpackaged,
                            missing=missing, unresolved=unresolved, rpms=rpms,
                            srpm=srpms[0] if srpms else None)
+
+
+_DOC_INSTALL_RES = [
+    re.compile(r"Installing (\S+) to \S*/usr/share/doc/"),                 # meson
+    re.compile(r"-- (?:Installing|Up-to-date): \S*/usr/share/doc/\S+/(\S+)$", re.M),  # cmake
+    re.compile(r"install .*?(\S+) '?\S*/usr/share/doc/"),                   # make
+]
+
+
+def upstream_doc_installs(build_log: str) -> list[str]:
+    """Basenames of documentation files the build system installed itself."""
+    names: dict[str, None] = {}
+    for rx in _DOC_INSTALL_RES:
+        for m in rx.finditer(build_log):
+            names[m[1].rsplit("/", 1)[-1]] = None
+    return list(names)

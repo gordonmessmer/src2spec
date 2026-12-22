@@ -106,3 +106,85 @@ def test_add_meson_args(tmp_path):
     spec.write_text("%build\n%meson \\\n    -Da=b\n%meson_build\n")
     add_meson_args(spec, ["-Dc=disabled"])
     assert spec.read_text() == "%build\n%meson \\\n    -Da=b -Dc=disabled\n%meson_build\n"
+
+
+def test_apply_harvest_scriptlets_and_check(tmp_path):
+    spec = tmp_path / "hello.spec"
+    spec.write_text(SPEC.replace("%check\n%meson_test\n\n", ""))
+    h = harvest(["/usr/bin/hello", "/usr/lib/systemd/system/hello.service",
+                 "/usr/share/applications/hello.desktop"], "hello")
+    apply_harvest(spec, h, "hello")
+    text = spec.read_text()
+    assert "BuildRequires:  systemd-rpm-macros\n" in text
+    assert "BuildRequires:  desktop-file-utils\n" in text
+    assert ("%check\ndesktop-file-validate %{buildroot}%{_datadir}/applications/"
+            "%{name}.desktop\n") in text
+    order = [text.index(x) for x in ("%install", "%check", "%post\n", "%preun\n",
+                                     "%postun\n", "%files")]
+    assert order == sorted(order)
+    assert "%post\n%systemd_post %{name}.service\n" in text
+    apply_harvest(spec, h, "hello")
+    assert spec.read_text().count("%systemd_post ") == 1
+
+
+def test_test_failure_edits(tmp_path):
+    from src2spec.spec.edit import disable_tests, ignore_test_failures, skip_tests
+    base = SPEC.replace("%check\n%meson_test\n", "%check\n%ctest\n")
+    spec = tmp_path / "hello.spec"
+    spec.write_text(base)
+    assert skip_tests(spec, "ctest", ["net.http", "parser_test"], "Needs network access.")
+    assert ("%check\n# Needs network access.\n"
+            "%ctest --exclude-regex '^(net\\.http|parser_test)$'\n") in spec.read_text()
+
+    spec.write_text(SPEC.replace("%meson_test", "%pytest"))
+    skip_tests(spec, "pytest", ["tests/a.py::test_pager[test0-less]",
+                                "tests/a.py::test_pager[test1-less]", "tests/b.py::test_x"],
+               "Requires less.")
+    assert "%pytest -k 'not test_pager and not test_x'\n" in spec.read_text()
+
+    spec.write_text(SPEC)
+    assert ignore_test_failures(spec, "Known upstream failure on x86_64, see issue 12.")
+    assert ("# Known upstream failure on x86_64, see issue 12.\n%meson_test || :\n"
+            in spec.read_text())
+    assert not ignore_test_failures(spec, "again")
+
+    spec.write_text(SPEC)
+    assert disable_tests(spec, "Tests require a running display server.")
+    assert "# Tests require a running display server.\n#%meson_test\n" in spec.read_text()
+
+
+def test_move_docs_to_install(tmp_path):
+    from src2spec.mock import upstream_doc_installs
+    from src2spec.spec.edit import move_docs_to_install, relative_docs
+    log = ("Installing README.md to /builddir/build/BUILD/x/BUILDROOT/usr/share/doc/hello\n"
+           "-- Installing: /builddir/build/BUILD/x/BUILDROOT/usr/share/doc/hello/AUTHORS\n")
+    assert upstream_doc_installs(log) == ["README.md", "AUTHORS"]
+    spec = tmp_path / "hello.spec"
+    spec.write_text(SPEC.replace("%license LICENSE\n", "%license LICENSE\n%doc NEWS README.md\n"))
+    assert relative_docs(spec) == ["NEWS", "README.md"]
+    assert move_docs_to_install(spec, ["NEWS"])
+    text = spec.read_text()
+    assert "%doc" not in text
+    assert ("%install\n%meson_install\n"
+            "install -Dpm 0644 -t %{buildroot}%{_pkgdocdir} NEWS\n") in text
+
+
+def test_gnome_help_find_lang(tmp_path):
+    spec = tmp_path / "hello.spec"
+    spec.write_text(SPEC)
+    apply_harvest(spec, harvest(["/usr/share/locale/de/LC_MESSAGES/hello.mo"], "hello"), "hello")
+    apply_harvest(spec, harvest(["/usr/share/help/C/hello/index.page"], "hello"), "hello")
+    text = spec.read_text()
+    assert "%find_lang %{name} --with-gnome\n" in text
+    assert text.count("%find_lang") == 1
+
+
+def test_disable_tests_with_make_vars(tmp_path):
+    from src2spec.spec.edit import disable_tests
+    p = tmp_path / "x.spec"
+    p.write_text("Name: x\nVersion: 1\nRelease: 1\nSummary: x\nLicense: MIT\n"
+                 "Source0: x.tar.gz\n\n%description\nx\n\n%check\n"
+                 "%make_build VERSION=%{version} PREFIX=%{_prefix} test\n\n%files\n")
+    assert disable_tests(p, "tests require network access")
+    text = p.read_text()
+    assert "# tests require network access\n#%make_build VERSION=%{version}" in text

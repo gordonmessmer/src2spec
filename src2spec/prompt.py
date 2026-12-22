@@ -105,6 +105,32 @@ class Prompter:
             return current
         return edit_text(current or "", label)
 
+    def choose(self, question: str, options: list[tuple[str, str]], default: str) -> str:
+        """Pick one of options [(key, label)]; non-interactive returns default."""
+        if not self.interactive:
+            return default
+        self.say(question)
+        for key, label in options:
+            self.say(f"  [{key}] {label}" + ("  (default)" if key == default else ""))
+        keys = {k for k, _ in options}
+        while True:
+            try:
+                answer = input("Choice: ").strip().lower() or default
+            except EOFError:
+                return default
+            if answer in keys:
+                return answer
+
+    def ask_text(self, label: str) -> str | None:
+        """Free-text answer (None when non-interactive or empty)."""
+        if not self.interactive:
+            return None
+        try:
+            answer = input(f"{label}: ").strip()
+        except EOFError:
+            return None
+        return answer or None
+
     def yes_no(self, question: str, default: bool = True) -> bool:
         if not self.interactive:
             return default

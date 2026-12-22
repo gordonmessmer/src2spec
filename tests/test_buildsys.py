@@ -115,7 +115,7 @@ check:
     spec = render(_ctx(det))
     assert "%make_build PREFIX=%{_prefix} MANDIR=%{_mandir}\n" in spec
     assert "%make_install PREFIX=%{_prefix} MANDIR=%{_mandir}\n" in spec
-    assert "%check\n%make_build check\n" in spec
+    assert "%check\n%make_build PREFIX=%{_prefix} MANDIR=%{_mandir} check\n" in spec
 
 
 def test_makefile_without_destdir(tmp_path):
@@ -216,9 +216,16 @@ def test_cmake_hardcoded_lib_loses_to_autotools(tmp_path):
 def test_cmake_hardcoded_lib_via_variable(tmp_path):
     _write(tmp_path, {"CMakeLists.txt": "project(yaml C)\n"
                                         "if(NOT DEFINED INSTALL_LIB_DIR)\n"
-                                        "  set(INSTALL_LIB_DIR lib)\nendif()\n"})
+                                        "  set(INSTALL_LIB_DIR lib)\nendif()\n"
+                                        "set(INSTALL_CMAKE_DIR cmake CACHE PATH \"x\")\n"
+                                        "install(TARGETS y DESTINATION ${INSTALL_LIB_DIR})\n"})
     [det] = detect_build_systems(tmp_path)
-    assert det.score == 70
+    assert det.score == 85
+    assert det.extra["cmake_args"] == ["-DINSTALL_LIB_DIR=%{_libdir}",
+                                       "-DINSTALL_CMAKE_DIR=%{_libdir}/cmake/%{name}"]
+    _write(tmp_path, {"CMakeLists.txt": "project(yaml C)\nset(LIB_DIR lib)\n"})
+    [det] = detect_build_systems(tmp_path)
+    assert det.score == 70 and det.extra["cmake_args"] == []
 
 
 def test_library_and_header_wants(tmp_path):
@@ -311,3 +318,13 @@ AC_CHECK_HEADERS([a.h \\
         Want("header", ("a.h",), "configure.ac AC_CHECK_HEADERS"),
         Want("header", ("b.h",), "configure.ac AC_CHECK_HEADERS"),
     ]
+
+
+def test_makefile_git_version_and_unitdir(tmp_path):
+    _write(tmp_path, {"Makefile": "VERSION ?= $(shell git describe --tags --dirty)\n"
+                                  "PREFIX ?= /usr/local\nSYSTEMDUNITDIR ?= /etc/systemd/system\n"
+                                  "install:\n\tinstall -D x $(DESTDIR)$(PREFIX)/bin/x\n"})
+    [det] = detect_build_systems(tmp_path)
+    assert det.extra["make_vars"] == ["VERSION=%{version}", "PREFIX=%{_prefix}",
+                                      "SYSTEMDUNITDIR=%{_unitdir}"]
+    assert "systemd-rpm-macros" in det.buildrequires
