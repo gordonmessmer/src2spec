@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "src2spec"
+version = "0.1.0"
+description = "Generate idiomatic Fedora RPM specs for software outside language registries"
+readme = "PLAN.md"
+license = "0BSD"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = ["jinja2>=3.1"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+src2spec = "src2spec.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["src2spec*"]
+
+[tool.setuptools.package-data]
+"src2spec.spec" = ["templates/*.j2"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: requires mock / network"]

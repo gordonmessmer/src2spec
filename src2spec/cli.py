@@ -1,0 +1,295 @@
+"""Command-line interface."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+import tarfile
+from pathlib import Path
+
+from . import __version__
+from .acquire import (Acquired, AcquireError, acquire, expand, is_archive_name,
+                      repo_name_from_url, source_filename, _name_from_archive)
+from .detect import metadata
+from .detect.buildsys import available_names, detect_build_systems
+from .prompt import Prompter, PromptError
+from .spec.render import SpecContext, default_packager, render
+from .state import Confidence as C
+from .state import STATE_DIR, Session
+
+FEDORA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+DOC_FILE_RE = re.compile(r"^(README|NEWS|CHANGELOG|CHANGES|AUTHORS)(\.(md|rst|txt))?$",
+                         re.IGNORECASE)
+
+
+def log(msg: str = "") -> None:
+    print(msg, file=sys.stderr)
+
+
+def _validate_name(v: str) -> str | None:
+    return None if FEDORA_NAME_RE.match(v) else "invalid package name"
+
+
+def _validate_version(v: str) -> str | None:
+    if "-" in v or not re.match(r"^[A-Za-z0-9._+~^]+$", v):
+        return "Version may only contain alphanumerics and . _ + ~ ^ (no '-')"
+    return None
+
+
+def _validate_summary(v: str) -> str | None:
+    if "\n" in v:
+        return "summary must be a single line"
+    return None
+
+
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="src2spec",
+        description="Generate an idiomatic Fedora RPM spec from upstream source.")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    new = sub.add_parser("new", help="start a new spec from a URL or path")
+    new.add_argument("source", help="git repository URL, archive URL, local archive "
+                                    "or local directory")
+    new.add_argument("-o", "--outdir", type=Path,
+                     help="output directory (default: ./<name>)")
+    new.add_argument("--force", action="store_true",
+                     help="overwrite an existing session in the output directory")
+    meta = new.add_argument_group("package metadata (skips detection and prompting)")
+    meta.add_argument("--name")
+    meta.add_argument("--pkg-version", dest="pkg_version", metavar="VERSION")
+    meta.add_argument("--summary")
+    meta.add_argument("--license", metavar="SPDX")
+    meta.add_argument("--url")
+    meta.add_argument("--build-system", choices=available_names())
+    meta.add_argument("--tag", help="upstream git tag to package (default: latest release)")
+    mode = new.add_argument_group("behaviour")
+    mode.add_argument("--review-all", action="store_true",
+                      help="confirm every detected value, not only low-confidence ones")
+    mode.add_argument("-y", "--non-interactive", action="store_true",
+                      help="never prompt; fail if a required value is unknown")
+    mode.add_argument("--no-autospec", action="store_true",
+                      help="use Release: 1%%{?dist} and a manual %%changelog "
+                           "instead of rpmautospec")
+    new.set_defaults(func=cmd_new)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except (AcquireError, PromptError) as e:
+        log(f"error: {e}")
+        return 1
+    except KeyboardInterrupt:
+        log("\ninterrupted")
+        return 130
+
+
+# --------------------------------------------------------------------------
+
+def _guess_name(source: str) -> str:
+    if is_archive_name(source):
+        return _name_from_archive(source_filename(source) if "://" in source
+                                  else Path(source).name)
+    if "://" in source or source.startswith("git@"):
+        return repo_name_from_url(source)
+    return Path(source).expanduser().resolve().name
+
+
+def cmd_new(args: argparse.Namespace) -> int:
+    outdir = (args.outdir or Path.cwd() / (args.name or _guess_name(args.source))).resolve()
+    if (outdir / STATE_DIR).exists() and not args.force:
+        log(f"error: {outdir} already contains a src2spec session; use --force to "
+            "start over")
+        return 1
+    if (outdir / STATE_DIR).exists():
+        shutil.rmtree(outdir / STATE_DIR)
+    session = Session(outdir=outdir)
+    facts = session.facts
+    for key, value in (("name", args.name), ("version", args.pkg_version),
+                       ("summary", args.summary), ("license", args.license),
+                       ("url", args.url), ("build_system", args.build_system)):
+        if value:
+            facts.set_user(key, value, source="command line")
+    session.data["autospec"] = not args.no_autospec
+    session.save()
+
+    # 1. Acquire
+    acq = acquire(args.source, session.state_dir, tag=args.tag, log=log)
+    session.data["acquired"] = acq.to_json()
+    tree = Path(acq.tree)
+    if acq.project_url:
+        facts.propose("url", acq.project_url, "repository URL", C.HIGH)
+    if acq.version:
+        src = "snapshot of default branch" if acq.commit else "release tag"
+        facts.propose("version", acq.version, src, C.HIGH)
+    facts.propose("name", acq.name_hint, "source location", C.LOW)
+    session.mark_done("acquire")
+
+    # 2. Detect
+    detections = detect_build_systems(tree)
+    if detections:
+        best = detections[0]
+        conf = C.HIGH if len(detections) == 1 else C.MEDIUM
+        facts.propose("build_system", best.name, best.reason, conf)
+    metadata.gather(tree, facts, detections)
+    _check_version_agreement(facts, detections, acq)
+    session.mark_done("detect")
+
+    # 3. Confirm
+    prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
+    log("\nPackage information:")
+    name = prompter.confirm_fact(facts, "name", "Name", validate=_validate_name)
+    prompter.confirm_fact(facts, "version", "Version", validate=_validate_version)
+    summary = prompter.confirm_fact(facts, "summary", "Summary",
+                                    validate=_validate_summary)
+    tidy, warnings = metadata.tidy_summary(summary, name)
+    if tidy != summary:
+        facts.set_user("summary", tidy, source=f"{facts.get('summary').source}, tidied")
+    for w in warnings:
+        log(f"  warning: {w}")
+    prompter.confirm_fact(facts, "license", "License (SPDX)")
+    prompter.confirm_fact(facts, "url", "URL")
+    prompter.confirm_fact(facts, "description", "Description", multiline=True)
+    if not available_names():
+        raise PromptError("no build systems available")
+    build_system = prompter.confirm_fact(facts, "build_system", "Build system",
+                                         choices=available_names())
+    if build_system is None or not any(d.name == build_system for d in detections):
+        raise PromptError(
+            f"no supported build system found in the source (supported so far: "
+            f"{', '.join(available_names())})")
+    session.mark_done("confirm")
+
+    # 4. Render
+    det = next(d for d in detections if d.name == build_system)
+    for note in det.notes:
+        log(f"  note: {note}")
+    ctx = _make_context(session, acq, det, tree)
+    spec_path = outdir / f"{facts.value('name')}.spec"
+    spec_path.write_text(render(ctx))
+    session.data["spec"] = spec_path.name
+    session.mark_done("render")
+
+    log(f"\nWrote {spec_path}")
+    log(f"Sources are in {outdir}")
+    log("Next: build in mock to harvest the file list (coming in M1).")
+    return 0
+
+
+def _check_version_agreement(facts, detections, acq: Acquired) -> None:
+    """Warn and lower confidence when tag and build files disagree on version."""
+    if not acq.version or acq.commit:
+        return
+    for det in detections:
+        declared = det.metadata.get("version")
+        if declared and declared != (acq.upstream_version or acq.version):
+            f = facts.get("version")
+            if f and f.confidence < C.USER:
+                f.confidence = C.LOW
+                f.source += f" ({det.name} declares {declared})"
+
+
+def _make_context(session: Session, acq: Acquired, det, tree: Path) -> SpecContext:
+    facts = session.facts
+    name, version = facts.value("name"), facts.value("version")
+    globals_: list[tuple[str, str]] = []
+    version_field = version
+    macros = {"name": name, "version": version, "url": facts.value("url") or ""}
+
+    if acq.commit:
+        globals_ += [("commit", acq.commit),
+                     ("shortcommit", "%(c=%{commit}; echo ${c:0:7})"),
+                     ("commitdate", acq.snapshot_date)]
+        version_field = "0^%{commitdate}git%{shortcommit}"
+        macros |= {"commit": acq.commit, "shortcommit": acq.commit[:7]}
+    if acq.upstream_version:
+        globals_.append(("upstream_version", acq.upstream_version))
+        macros["upstream_version"] = acq.upstream_version
+
+    source0 = _finalize_source0(session, acq, macros)
+    setup_dir = _macroize_setup_dir(acq, name, version)
+
+    doc_files = sorted(p.name for p in tree.iterdir()
+                       if p.is_file() and DOC_FILE_RE.match(p.name))
+    autospec = session.data.get("autospec", True)
+    return SpecContext(
+        name=name, version=version_field, summary=facts.value("summary"),
+        license=facts.value("license"), url=facts.value("url") or "",
+        source0=source0, description=facts.value("description"),
+        build_system=det.name, buildrequires=det.buildrequires,
+        license_files=facts.value("license_files", []), doc_files=doc_files,
+        has_tests=det.has_tests, noarch=det.arch_independent, globals=globals_,
+        setup_dir=setup_dir, tarbomb=acq.setup_dir is None and acq.kind != "local-dir",
+        autospec=autospec, packager="" if autospec else default_packager())
+
+
+def _finalize_source0(session: Session, acq: Acquired, macros: dict[str, str]) -> str:
+    """Return the Source0 template and place the archive where rpmbuild expects it."""
+    outdir = session.outdir
+    outdir.mkdir(parents=True, exist_ok=True)
+    name, version = macros["name"], macros["version"]
+
+    if acq.kind == "local-dir":
+        filename = f"{name}-{version}.tar.gz"
+        with tarfile.open(outdir / filename, "w:gz") as tf:
+            tf.add(acq.tree, arcname=f"{name}-{version}")
+        log(f"  warning: created {filename} from a local directory; replace Source0 "
+            "with an upstream URL before submitting")
+        return "%{name}-%{version}.tar.gz"
+
+    template = acq.source0 or Path(acq.archive).name
+    if acq.kind == "git":
+        repo = acq.name_hint
+        if name != repo and "#/" not in template:
+            # Forge archive paths may need the real repository name.
+            template = template.replace("%{name}", repo)
+    elif acq.kind == "archive-url":
+        template = _macroize_url(template, macros)
+    elif acq.kind == "local-archive":
+        log("  warning: Source0 is a local file; replace it with an upstream URL "
+            "before submitting")
+
+    target = outdir / source_filename(expand(template, macros))
+    if Path(acq.archive).resolve() != target.resolve():
+        shutil.copy2(acq.archive, target)
+    return template
+
+
+def _macroize_url(url: str, macros: dict[str, str]) -> str:
+    """https://h/foo/foo-1.2.tar.xz -> https://h/foo/%{name}-%{version}.tar.xz"""
+    t = url
+    if macros.get("url") and t.startswith(macros["url"].rstrip("/") + "/"):
+        t = "%{url}" + t[len(macros["url"].rstrip("/")):]
+    t = t.replace(macros["version"], "%{version}")
+    head, _, last = t.rpartition("/")
+    if last.startswith(macros["name"]):
+        last = "%{name}" + last[len(macros["name"]):]
+    t = f"{head}/{last}"
+    return t if expand(t, macros) == url else url
+
+
+def _macroize_setup_dir(acq: Acquired, name: str, version: str) -> str | None:
+    top = acq.setup_dir
+    if top is None:
+        return None
+    if acq.kind == "local-dir":
+        return None  # we create a %{name}-%{version} tarball ourselves
+    if acq.commit:
+        top = top.replace(acq.commit, "%{commit}")
+    raw = acq.upstream_version or version
+    top = top.replace(raw, "%{upstream_version}" if acq.upstream_version else "%{version}")
+    if top.startswith(name):
+        top = "%{name}" + top[len(name):]
+    return top
+
+
+if __name__ == "__main__":
+    sys.exit(main())

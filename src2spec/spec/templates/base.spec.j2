@@ -1,0 +1,62 @@
+{% for name, value in globals %}
+%global {{ name }} {{ value }}
+{% endfor %}
+{% if globals %}
+
+{% endif %}
+Name:           {{ name }}
+Version:        {{ version }}
+Release:        {{ "%autorelease" if autospec else "1%{?dist}" }}
+Summary:        {{ summary }}
+
+License:        {{ license }}
+URL:            {{ url }}
+Source0:        {{ source0 }}
+{% if noarch %}
+
+BuildArch:      noarch
+{% endif %}
+
+{% for br in buildrequires %}
+BuildRequires:  {{ br }}
+{% endfor %}
+
+%description
+{{ description }}
+
+
+%prep
+%autosetup -p1{{ setup_args }}
+
+
+%build
+{% block build %}{% endblock %}
+
+
+%install
+{% block install %}{% endblock %}
+
+{% if has_tests %}
+
+%check
+{% block check %}{% endblock %}
+
+{% endif %}
+
+%files
+{% for f in license_files %}
+%license {{ f }}
+{% endfor %}
+{% if doc_files %}
+%doc {{ doc_files | join(" ") }}
+{% endif %}
+# TODO: file list is harvested from the mock build (src2spec M1)
+
+
+%changelog
+{% if autospec %}
+%autochangelog
+{% else %}
+* {{ changelog_date }} {{ packager }} - {{ version }}-1
+- Initial package
+{% endif %}

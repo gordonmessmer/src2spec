@@ -1,0 +1,11 @@
+{% extends "base.spec.j2" %}
+{% block build %}
+%meson
+%meson_build
+{%- endblock %}
+{% block install %}
+%meson_install
+{%- endblock %}
+{% block check %}
+%meson_test
+{%- endblock %}
