@@ -434,11 +434,14 @@ def run_review(session: Session, result, prompter: Prompter, args) -> bool:
     name = session.facts.value("name")
     rpmlintrc = session.outdir / f"{name}.rpmlintrc"
     built = [p for p in [result.srpm, *result.rpms] if p]
-    findings = rv.run_rpmlint([spec, *built], rpmlintrc)
-    if findings is None:
+    lint = rv.run_rpmlint([spec, *built], rpmlintrc)
+    if lint is None:
         log("rpmlint is not installed; skipping the review (dnf install rpmlint).")
         return False
+    findings = lint.findings
     log(f"\nrpmlint: {len(findings)} finding(s).")
+    for p in lint.problems:
+        log(f"  warning: {p}; check the output by running rpmlint yourself")
     ctx = rv.FixContext(spec=spec, name=name,
                         build_system=session.facts.value("build_system", ""),
                         prompter=prompter, rpmlintrc=rpmlintrc)

@@ -125,8 +125,20 @@ def test_review_json(tmp_path):
         "SHOULD": {"Generic": [
             {"result": "fail", "name": "CheckBuildInMock", "text": "Builds in mock.",
              "note": None, "url": None}]}}}
-    items = rv.parse_review_json(data)
+    items, problems = rv.parse_review_json(data)
+    assert not problems
     assert [i.name for i in rv.review_failures(items)] == ["CheckNoNameConflict"]
+
+
+def test_review_json_layout_changes():
+    assert rv.parse_review_json({"checks": []})[1] == [
+        "review.json has no 'results' mapping; its format may have changed"]
+    items, problems = rv.parse_review_json({"results": {"MUST": {"Generic": [
+        {"result": "passed", "name": "A"}, {"text": "no name"}]}}})
+    assert [i.name for i in items] == ["A"]
+    assert any("lacks 'result' or 'name'" in p for p in problems)
+    assert any("unknown result values: passed" in p for p in problems)
+    assert rv.parse_review_json({"results": {}})[1] == ["review.json contains no check results"]
 
 
 def test_wrap_avoids_tag_like_lines(tmp_path):
@@ -150,3 +162,34 @@ def test_wrap_avoids_tag_like_lines(tmp_path):
     f = rv.LintFinding("hello.src", None, "W", "tag-in-description", "name:")
     report = rv.apply_rules([f], ctx)
     assert report.rebuild and "\nname: value" not in spec.read_text()
+
+
+def test_badness_suffix():
+    [f] = rv.parse_rpmlint("hello.x86_64: E: non-standard-dir-perm (Badness: 50) "
+                           "/usr/share/hello 0775")
+    assert (f.check, f.badness, f.detail) == ("non-standard-dir-perm", 50,
+                                              "/usr/share/hello 0775")
+    [g] = rv.parse_rpmlint("hello.spec:3: W: macro-in-comment %foo")
+    assert g.badness is None and g.line == 3
+
+
+def test_rpmlint_count_cross_check():
+    fs = rv.parse_rpmlint(LINT)
+    errors = sum(f.severity == "E" for f in fs)
+    warnings = sum(f.severity == "W" for f in fs)
+    good = LINT.replace("4 errors, 8 warnings", f"{errors} errors, {warnings} warnings")
+    assert rv.check_rpmlint_output(good, fs, 64) == []
+    # A line in an unrecognised format: parsed counts fall short of the summary.
+    assert "output format may have changed" in rv.check_rpmlint_output(
+        good, fs[1:], 64)[0]
+    assert "summary line is missing" in rv.check_rpmlint_output("", [], 0)[0]
+    assert rv.check_rpmlint_output("", [], 2, "error: bad config\n") == [
+        "rpmlint exited with status 2: error: bad config"]
+
+
+def test_run_rpmlint_reports_problems():
+    import subprocess
+    def fake(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, stdout="weird output\n", stderr="")
+    res = rv.run_rpmlint([Path("x.spec")], run=fake)
+    assert res.findings == [] and "summary line is missing" in res.problems[0]

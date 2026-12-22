@@ -23,17 +23,25 @@ MAX_SUMMARY = 79   # rpmlint's max-line-length for Summary and %description
 class LintFinding:
     package: str            # "foo.x86_64", "foo.src", "foo.spec"
     line: int | None        # spec line number, for spec findings
-    severity: str           # "E" or "W"
+    severity: str           # "E", "W" (or "I")
     check: str
     detail: str
+    badness: int | None = None   # shown by rpmlint only when > 1
 
     def __str__(self) -> str:
         where = f"{self.package}:{self.line}" if self.line else self.package
         return f"{where}: {self.severity}: {self.check} {self.detail}".rstrip()
 
 
-_LINT_RE = re.compile(r"^(?P<pkg>[^\s:]+?)(?::(?P<line>\d+))?: (?P<sev>[EW]): "
-                      r"(?P<check>[\w%.-]+)(?: (?P<detail>.*))?$")
+# rpmlint 2.x formats each message in rpmlint/filter.py (Filter.add_info) as
+#   {file}{.arch}:{line:} {level}: {check}[ (Badness: N)][ {detail}...]
+# There is no machine-readable output, so this is a text parser; the summary
+# line's counts are used to detect format changes (see LintResult.problems).
+_LINT_RE = re.compile(r"^(?P<pkg>[^\s:]+?)(?::(?P<line>\d+))?: (?P<sev>[EWI]): "
+                      r"(?P<check>[\w%.+-]+)(?: \(Badness: (?P<badness>\d+)\))?"
+                      r"(?: (?P<detail>.*))?$")
+_SUMMARY_RE = re.compile(r"\bchecked; (?P<errors>\d+) errors, (?P<warnings>\d+) warnings\b")
+_RPMLINT_OK_EXIT = {0, 64, 65, 66}   # clean, errors, errors only via -s, badness
 
 
 def parse_rpmlint(text: str) -> list[LintFinding]:
@@ -41,12 +49,49 @@ def parse_rpmlint(text: str) -> list[LintFinding]:
     for ln in text.splitlines():
         if (m := _LINT_RE.match(ln.strip())):
             out.append(LintFinding(m["pkg"], int(m["line"]) if m["line"] else None,
-                                   m["sev"], m["check"], (m["detail"] or "").strip()))
+                                   m["sev"], m["check"], (m["detail"] or "").strip(),
+                                   int(m["badness"]) if m["badness"] else None))
     return out
 
 
+def rpmlint_summary(text: str) -> tuple[int, int] | None:
+    """(errors, warnings) from rpmlint's closing summary line."""
+    matches = list(_SUMMARY_RE.finditer(text))
+    if not matches:
+        return None
+    return int(matches[-1]["errors"]), int(matches[-1]["warnings"])
+
+
+@dataclass
+class LintResult:
+    findings: list[LintFinding]
+    problems: list[str] = field(default_factory=list)   # reasons not to trust it
+
+
+def check_rpmlint_output(text: str, findings: list[LintFinding], returncode: int,
+                         stderr: str = "") -> list[str]:
+    problems = []
+    if returncode not in _RPMLINT_OK_EXIT:
+        tail = " ".join(stderr.strip().splitlines()[-3:])
+        problems.append(f"rpmlint exited with status {returncode}" +
+                        (f": {tail}" if tail else ""))
+    summary = rpmlint_summary(text)
+    if summary is None:
+        if returncode in _RPMLINT_OK_EXIT:
+            problems.append("rpmlint's summary line is missing; its output format may "
+                            "have changed")
+        return problems
+    errors = sum(1 for f in findings if f.severity == "E")
+    warnings = sum(1 for f in findings if f.severity == "W")
+    if (errors, warnings) != summary:
+        problems.append(f"rpmlint reported {summary[0]} errors and {summary[1]} "
+                        f"warnings, but {errors} and {warnings} were parsed; its "
+                        "output format may have changed")
+    return problems
+
+
 def run_rpmlint(paths: list[Path], rpmlintrc: Path | None = None,
-                run: Callable = subprocess.run) -> list[LintFinding] | None:
+                run: Callable = subprocess.run) -> LintResult | None:
     """Findings for the given spec/RPMs; None if rpmlint isn't available."""
     if run is subprocess.run and shutil.which("rpmlint") is None:
         return None
@@ -54,7 +99,9 @@ def run_rpmlint(paths: list[Path], rpmlintrc: Path | None = None,
     if rpmlintrc is not None and rpmlintrc.is_file():
         cmd += ["-r", str(rpmlintrc), "--ignore-unused-rpmlintrc"]
     proc = run(cmd + [str(p) for p in paths], capture_output=True, text=True)
-    return parse_rpmlint(proc.stdout)
+    findings = parse_rpmlint(proc.stdout)
+    return LintResult(findings, check_rpmlint_output(proc.stdout, findings,
+                                                     proc.returncode, proc.stderr or ""))
 
 
 def explain(check: str, run: Callable = subprocess.run) -> str:
@@ -405,14 +452,44 @@ class ReviewItem:
 _REVIEW_NOISE = {"CheckBuildInMock"}
 
 
-def parse_review_json(data: dict) -> list[ReviewItem]:
+# review.json has no documented schema or version; this is what fedora-review
+# 0.12 writes (FedoraReview/reports.py):
+#   {"results": {LEVEL: {GROUP: [{result, name, text, note, url}]}}, ...}
+# with result values from FedoraReview/check_base.py.
+_REVIEW_RESULTS = {"pass", "fail", "pending", "na"}
+
+
+def parse_review_json(data) -> tuple[list[ReviewItem], list[str]]:
+    """(items, problems): problems describe deviations from the expected layout."""
+    problems: list[str] = []
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, dict):
+        return [], ["review.json has no 'results' mapping; its format may have changed"]
     items = []
-    for groups in data.get("results", {}).values():
-        for group in groups.values():
+    unexpected: set[str] = set()
+    for level, groups in results.items():
+        if not isinstance(groups, dict):
+            problems.append(f"review.json: results[{level!r}] is not a mapping")
+            continue
+        for gname, group in groups.items():
+            if not isinstance(group, list):
+                problems.append(f"review.json: results[{level!r}][{gname!r}] is not a list")
+                continue
             for it in group:
-                items.append(ReviewItem(it.get("result", ""), it.get("name", ""),
-                                        it.get("text", ""), it.get("note"), it.get("url")))
-    return items
+                if not isinstance(it, dict) or "result" not in it or "name" not in it:
+                    problems.append(f"review.json: an item in {level}/{gname} lacks "
+                                    "'result' or 'name'")
+                    continue
+                if it["result"] not in _REVIEW_RESULTS:
+                    unexpected.add(str(it["result"]))
+                items.append(ReviewItem(it["result"], it["name"], it.get("text", ""),
+                                        it.get("note"), it.get("url")))
+    if unexpected:
+        problems.append("review.json uses unknown result values: " +
+                        ", ".join(sorted(unexpected)))
+    if not items and not problems:
+        problems.append("review.json contains no check results")
+    return items, problems
 
 
 def run_fedora_review(name: str, spec: Path, rpms: list[Path], workdir: Path,
@@ -436,7 +513,14 @@ def run_fedora_review(name: str, spec: Path, rpms: list[Path], workdir: Path,
         log(f"fedora-review failed (exit {proc.returncode}); see "
             f"{workdir / 'fedora-review.log'}")
         return [], workdir / "fedora-review.log"
-    items = parse_review_json(json.loads(report.read_text()))
+    try:
+        data = json.loads(report.read_text())
+    except ValueError as e:
+        log(f"warning: can't parse {report}: {e}")
+        return [], report.with_name("review.txt")
+    items, problems = parse_review_json(data)
+    for p in problems:
+        log(f"warning: {p}")
     return items, report.with_name("review.txt")
 
 
