@@ -189,9 +189,21 @@ def test_python_setup_py_compiled(tmp_path):
     assert det.extra["has_scripts"]
 
 
-def test_handwritten_configure_is_not_autotools(tmp_path):
+def test_handwritten_configure(tmp_path):
+    # A ready Makefile beside it: plain make first, configure the alternative.
     _write(tmp_path, {"configure": "#!/bin/sh\necho custom\n", "Makefile": "all:\n"})
-    assert [d.name for d in detect_build_systems(tmp_path)] == ["make"]
+    assert [d.name for d in detect_build_systems(tmp_path)] == ["make", "autotools"]
+    # Only Makefile.in (chrony): configure it, without autoreconf.
+    (tmp_path / "Makefile").unlink()
+    (tmp_path / "Makefile.in").write_text("all:\ncheck:\n")
+    [det] = detect_build_systems(tmp_path)
+    assert det.name == "autotools" and not det.extra["autoreconf"] and det.has_tests
+    assert "autoconf" not in det.buildrequires and "gcc" in det.buildrequires
+    assert any("hand-written" in n for n in det.notes)
+    assert "%build\n%configure\n%make_build\n" in render(_ctx(det))
+    # Not a shell script: not a configure script either.
+    (tmp_path / "configure").write_text("print('hi')\n")
+    assert detect_build_systems(tmp_path) == []
 
 
 def test_cmake_old_policy_minimum(tmp_path):
