@@ -13,7 +13,8 @@ from pathlib import Path
 
 from . import __version__, licenses, licscan
 from .acquire import (Acquired, AcquireError, acquire, expand, is_archive_name,
-                      repo_name_from_url, source_filename, _name_from_archive)
+                      repo_name_from_url, source_filename, strip_archive_suffix,
+                      _name_from_archive)
 from .detect import metadata
 from .detect.license import detect_licenses
 from .detect.fedora import check_fedora
@@ -1125,7 +1126,7 @@ def _finalize_source0(session: Session, acq: Acquired, macros: dict[str, str]) -
             # Forge archive paths may need the real repository name.
             template = template.replace("%{name}", repo)
     elif acq.kind == "archive-url":
-        template = _macroize_url(template, macros)
+        template = _local_file_name(_macroize_url(template, macros), macros)
     elif acq.kind == "local-archive":
         log("  warning: Source0 is a local file; replace it with an upstream URL "
             "before submitting")
@@ -1149,6 +1150,19 @@ def _macroize_url(url: str, macros: dict[str, str]) -> str:
         last = "%{name}" + last[len(macros["name"]):]
     t = f"{head}/{last}"
     return t if expand(t, macros) == url else url
+
+
+def _local_file_name(template: str, macros: dict[str, str]) -> str:
+    """Add '#/%{name}-%{version}.tar.gz' when the URL's file name doesn't name the
+    package (forge tag archives: .../archive/refs/tags/3.4.1.tar.gz), so the
+    downloaded file doesn't collide with other packages' sources."""
+    if "#/" in template:
+        return template
+    filename = source_filename(expand(template, macros))
+    if macros["name"].lower() in filename.lower():
+        return template
+    suffix = filename[len(strip_archive_suffix(filename)):]
+    return f"{template}#/%{{name}}-%{{version}}{suffix}"
 
 
 def _macroize_setup_dir(acq: Acquired, name: str, version: str) -> str | None:

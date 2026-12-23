@@ -130,9 +130,6 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
 
 - Libraries installed to /usr/lib by build systems that ignore libdir: suggest
   the right configure/Make option instead of only warning (CMake is handled).
-- Forge tag-archive URLs given directly (`.../archive/refs/tags/3.4.1.tar.gz`)
-  keep a bare `%{version}.tar.gz` file name; append `#/%{name}-%{version}.tar.gz`
-  as the git path does.
 - `-doc` and plugin subpackage splits (deferred from M4; header-only libraries
   are in M7).
 - README summaries can pick an unhelpful sentence (ani-cli: "ani-cli is on

@@ -184,3 +184,16 @@ def test_archive_version_conflict_is_low_confidence(tmp_path):
     fact = Session.load(out).facts.get("version")
     assert fact.value == "1.2"
     assert "its top directory 1.3" in fact.source
+
+
+def test_local_file_name_for_tag_archives():
+    from src2spec.cli import _local_file_name
+    m = {"name": "htop", "version": "3.4.1", "url": "https://htop.dev/"}
+    tag = "https://github.com/htop-dev/htop/archive/refs/tags/%{version}.tar.gz"
+    assert _local_file_name(tag, m) == tag + "#/%{name}-%{version}.tar.gz"
+    release = ("https://github.com/htop-dev/htop/releases/download/%{version}/"
+               "%{name}-%{version}.tar.xz")
+    assert _local_file_name(release, m) == release
+    assert _local_file_name("https://e.org/dl/%{version}.zip", m) == \
+        "https://e.org/dl/%{version}.zip#/%{name}-%{version}.zip"
+    assert _local_file_name(tag + "#/x.tar.gz", m) == tag + "#/x.tar.gz"
