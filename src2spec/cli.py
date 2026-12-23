@@ -20,7 +20,7 @@ from .detect.license import detect_licenses
 from .detect.fedora import check_fedora
 from .detect.registry import find_registry_matches
 from .detect.buildsys import available_names, detect_build_systems
-from .files import ancestor_dirs, harvest, undo_header_only
+from .files import ancestor_dirs, harvest, owned_elsewhere, undo_header_only
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
 from .report import EXIT_FAILED, EXIT_OK, EXIT_STOPPED, Report
@@ -906,7 +906,8 @@ def _harvest_round(session: Session, spec: Path, name: str, result, runner, reso
                    prompter: Prompter) -> str | None:
     """Propose %files entries for unpackaged files and unpackaged empty
     directories. Returns "applied", "rejected", or None when there's nothing
-    to add. Rejected empty directories aren't proposed again."""
+    to add. Empty directories that are rejected, or that other packages own,
+    aren't considered again."""
     files_sub = session.data.get("files_sub")
     listed = listed_paths(spec)
     ignored = session.data.setdefault("ignored_empty_dirs", [])
@@ -921,9 +922,16 @@ def _harvest_round(session: Session, spec: Path, name: str, result, runner, reso
     if owners is None:
         log("  note: repository queries unavailable; owning only directories "
             "named after the package")
+    else:
+        # Other packages' directories (/etc, ...): never ours; don't look again.
+        foreign = [d for d in empties if owned_elsewhere(d, owners, name)]
+        if foreign:
+            ignored.extend(foreign)
+            session.save()
+            empties = [d for d in empties if d not in foreign]
+    if not result.unpackaged and not empties:
+        return None
     h = harvest(result.unpackaged, name, owners=owners, listed=listed, empty_dirs=empties)
-    if not result.unpackaged and not (h.main or h.devel):
-        return None         # the empty directories belong to other packages
     if h.header_only and spec_ships_binaries(spec, files_sub):
         undo_header_only(h)
     if result.unpackaged:

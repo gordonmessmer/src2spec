@@ -131,6 +131,12 @@ def _foreign(owners: set[str], name: str) -> set[str]:
     return {o for o in owners if o != name and not o.startswith(name + "-")}
 
 
+def owned_elsewhere(d: str, owners: Owners, name: str) -> bool:
+    """Whether another package owns directory d. Directories the lookup didn't
+    cover count as owned, to stay on the safe side."""
+    return d not in owners or bool(_foreign(owners[d], name))
+
+
 def _top_unowned(path: str, owners: Owners, name: str, is_dir: bool = False) -> str | None:
     """The shallowest ancestor directory (or the path itself, for a directory)
     that nothing (else) owns, if any. Directories missing from `owners` count
@@ -261,15 +267,13 @@ def harvest(paths: list[str], name: str, owners: Owners | None = None,
 
     `listed` is what the spec already packages: a directory with entries in it
     is not owned wholesale again. `empty_dirs` are empty directories in the
-    buildroot that the spec doesn't package yet (rpm doesn't report them as
-    unpackaged); the ones no other package owns are listed too.
+    buildroot (rpm doesn't report them as unpackaged) that the spec doesn't
+    package yet and no other package owns (see `owned_elsewhere`).
     """
     h = Harvest()
     remaining: list[str] = []
     listed = listed or Listed()
-    # Another package's directory (or one the lookup didn't cover): not ours.
-    empties = {d for d in empty_dirs
-               if owners is None or (d in owners and not _foreign(owners[d], name))}
+    empties = set(empty_dirs)
 
     for path in paths:
         # Debug files are reported as unpackaged until their binary is listed;

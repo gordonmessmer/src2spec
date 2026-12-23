@@ -1,6 +1,6 @@
 """Directory ownership from repository owners (SOPE's layout, Rawhide's owners)."""
 
-from src2spec.files import Listed, ancestor_dirs, harvest
+from src2spec.files import Listed, ancestor_dirs, harvest, owned_elsewhere
 from src2spec.resolve import Resolver
 
 SOPE = [
@@ -157,6 +157,9 @@ def test_empty_directories():
     empties = ["/var/lib/foo/cache", "/etc/foo.d", "/usr/share/other"]
     owners = _owners(paths, dirs=empties)
     owners["/usr/share/other"] = {"other"}          # someone else's: left alone
+    assert [d for d in empties if owned_elsewhere(d, owners, "foo")] == ["/usr/share/other"]
+    assert owned_elsewhere("/not/looked/up", owners, "foo")
+    empties.remove("/usr/share/other")
     h = harvest(paths, "foo", owners=owners, empty_dirs=empties)
     assert h.main == ["%{_bindir}/%{name}", "%dir %{_sysconfdir}/%{name}.d",
                       "%{_sharedstatedir}/%{name}/"]
