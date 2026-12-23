@@ -20,7 +20,7 @@ from .detect.license import detect_licenses
 from .detect.fedora import check_fedora
 from .detect.registry import find_registry_matches
 from .detect.buildsys import available_names, detect_build_systems
-from .files import harvest
+from .files import ancestor_dirs, harvest
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
 from .report import EXIT_FAILED, EXIT_OK, EXIT_STOPPED, Report
@@ -567,7 +567,14 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
             break
         if result.outcome is Outcome.UNPACKAGED:
             _fix_doc_conflict(result, spec, prompter)
-            h = harvest(result.unpackaged, name)
+            owners = None
+            if resolver.check_available():
+                log("Checking which directories other packages own...")
+                owners = resolver.dir_owners(ancestor_dirs(result.unpackaged))
+            if owners is None:
+                log("  note: repository queries unavailable; owning only directories "
+                    "named after the package")
+            h = harvest(result.unpackaged, name, owners=owners)
             log(f"\n{len(result.unpackaged)} installed file(s) are not in %files. "
                 "Proposed changes:")
             for line in _describe_harvest(h):
@@ -861,6 +868,8 @@ def _describe_harvest(h) -> list[str]:
     if h.header_only:
         lines.append("layout: header-only library (-devel only, Provides: %{name}-static"
                      + (", noarch)" if h.devel_noarch else ")"))
+    lines += [f"Requires: {r}" + ("" if sub == "main" else f"  (in -{sub})")
+              for sub, reqs in h.requires.items() for r in reqs]
     lines += [f"%files: {e}" for e in h.main]
     lines += [f"%files devel: {e}" for e in h.devel]
     lines += [f"%check: {ln}" for ln in h.check_lines]

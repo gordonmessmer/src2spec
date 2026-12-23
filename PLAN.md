@@ -219,9 +219,42 @@ workaround, at the cost of library/header -> package mapping.
       pointing at an earlier session's result directory (a local repo made
       with createrepo_c); later consider mock's `--chain`/`--localrepo` for
       building several sessions in order.
+- [ ] Directory owners (`Resolver.dir_owners`) come from the same
+      repositories, so a Copr stack's `*-filesystem` package is recognised
+      instead of its directories being owned again.
 - [ ] Reword reports so "not in Rawhide" isn't presented as "can't be
       packaged"; the already-packaged / retired checks stay Fedora-specific
       and advisory.
+
+## Directory ownership
+
+A package must own the directories it creates, or require a package that
+owns them, and must not own directories other packages own (fedora-review
+checks both). rpm reports only unpackaged files, so the harvest has to work
+out directories itself. After a build with unpackaged files, every parent
+directory is looked up in the repositories (one `dnf repoquery --file`
+query with filelists metadata; ~5 s for SOPE's 40 directories):
+
+- owned by `filesystem`: nothing to do;
+- owned by other packages: `Requires:` the single owner, or the
+  `*-filesystem` one, or one named after a path component (hicolor ->
+  hicolor-icon-theme); otherwise a note asks the packager to choose
+  between requiring and co-owning;
+- owned by nothing: the topmost such directory is owned wholesale (`dir/`)
+  when all its files go to one subpackage; otherwise `%dir` in the base
+  package and the same decision one level down.
+
+The package's own name doesn't count as "another owner" (repackaging
+something already in Fedora). Without repository access, the old name-based
+heuristic applies.
+
+- [ ] Empty directories created by `make install` (e.g. `/var/lib/foo`):
+      rpm doesn't report them and mock removes the buildroot after a
+      successful build; listing them needs `--no-cleanup-after` and
+      `rpmbuild --noclean`, or a `find -type d -empty` step in %install.
+- [ ] A second harvest round can add `dir/` next to file entries from an
+      earlier round in the same directory (rpm warns "File listed twice");
+      merge them.
 
 ## License detection that reduces review loops
 

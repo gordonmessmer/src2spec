@@ -116,6 +116,11 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str,
         # -devel subpackage
         if h.devel:
             changes += _merge_devel(secs, h, files_sub)
+        devel_requires = h.requires.get("devel", [])
+        if h.header_only:
+            devel_requires = sorted(set(devel_requires) | set(h.requires.get("main", [])))
+        if devel_requires:
+            changes += _add_subpackage_requires(secs, "devel", devel_requires)
 
         # %check validation (desktop files, AppStream metadata)
         if h.check_lines:
@@ -153,7 +158,50 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str,
     if h.buildrequires:
         changes += [f"BuildRequires: {b}" for b in add_buildrequires(spec_path,
                                                                      h.buildrequires)]
+    if h.requires.get("main") and not h.header_only:
+        changes += [f"Requires: {r}" for r in add_requires(spec_path, h.requires["main"])]
     return changes
+
+
+def _add_subpackage_requires(secs, sub: str, reqs: list[str]) -> list[str]:
+    idx = _find(secs, "package", sub)
+    if idx is None:
+        return []
+    body = _body(secs[idx])
+    have = {ln.split(None, 1)[1].strip() for ln in body
+            if ln.startswith("Requires:") and len(ln.split(None, 1)) == 2}
+    new = [r for r in reqs if r not in have]
+    if not new:
+        return []
+    last = max((i for i, ln in enumerate(body) if ln.startswith("Requires:")),
+               default=len(body) - 1)
+    body[last + 1:last + 1] = [f"Requires:       {r}" for r in new]
+    secs[idx] = _section("package", secs[idx].options, body + [""])
+    return [f"%package {sub}: Requires: {r}" for r in new]
+
+
+def add_requires(spec_path: Path, reqs: list[str]) -> list[str]:
+    """Add Requires to the main package's preamble; return those added."""
+    import re
+    text = spec_path.read_text()
+    head, sep, rest = text.partition("\n%description")
+    have = set(re.findall(r"(?m)^Requires:\s*(.+?)\s*$", head))
+    new = [r for r in dict.fromkeys(reqs) if r not in have]
+    if not new:
+        return []
+    lines = head.splitlines(keepends=True)
+    anchor = max((i for i, ln in enumerate(lines) if ln.startswith("Requires:")), default=None)
+    if anchor is None:
+        anchor = max((i for i, ln in enumerate(lines)
+                      if re.match(r"^(BuildRequires|Source\d*|URL|License):", ln)), default=None)
+        if anchor is None:
+            return []
+        insert = ["\n"] + [f"Requires:       {r}\n" for r in new]
+    else:
+        insert = [f"Requires:       {r}\n" for r in new]
+    lines[anchor + 1:anchor + 1] = insert
+    spec_path.write_text("".join(lines) + sep + rest)
+    return new
 
 
 def _merge_main_files(secs, idx: int, h: Harvest, lang_files: list[str],

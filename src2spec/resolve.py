@@ -58,6 +58,36 @@ class Resolver:
         pkgs = self.whatprovides(cap)
         return None if pkgs is None else bool(pkgs)
 
+    def dir_owners(self, dirs: list[str], batch: int = 200) -> dict[str, set[str]] | None:
+        """Packages owning each directory ({} entry = no owner), or None if the
+        repositories can't be queried. Directories are only in the filelists
+        metadata, and one query per batch returns each owner's file list, which
+        maps the owners back to individual directories."""
+        if not dirs:
+            return {}
+        if not self.check_available():
+            return None
+        owners: dict[str, set[str]] = {d: set() for d in dirs}
+        for i in range(0, len(dirs), batch):
+            chunk = dirs[i:i + batch]
+            cmd = ["dnf", "-q", "repoquery", f"--repo={self.repo}",
+                   f"--releasever={self.releasever}",
+                   "--setopt=optional_metadata_types=filelists",
+                   "--qf", "@@%{name}\n%{files}\n", "--file", ",".join(chunk)]
+            try:
+                proc = self.run(cmd, capture_output=True, text=True, timeout=600)
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            if proc.returncode != 0:
+                return None
+            current = None
+            for line in proc.stdout.splitlines():
+                if line.startswith("@@"):
+                    current = line[2:].strip()
+                elif current and line in owners:
+                    owners[line].add(current)
+        return owners
+
     def package_for_file(self, path: str) -> str | None:
         """Best single package for a file path (prefers -devel), or None."""
         pkgs = self.whatprovides(path) or []

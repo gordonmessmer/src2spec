@@ -84,6 +84,50 @@ class Harvest:
     # no base package; -devel can be noarch when nothing lands in %{_libdir}.
     header_only: bool = False
     devel_noarch: bool = False
+    # Packages owning directories the files go into: {"main"|"devel": [names]}.
+    requires: dict[str, list[str]] = field(default_factory=dict)
+
+
+Owners = dict[str, set[str]]     # directory -> owning packages (empty: no owner)
+
+
+def ancestor_dirs(paths: list[str]) -> list[str]:
+    """Every parent directory of the paths, below /, sorted."""
+    out: set[str] = set()
+    for p in paths:
+        for parent in PurePosixPath(p).parents:
+            if str(parent) != "/":
+                out.add(str(parent))
+    return sorted(out)
+
+
+def _foreign(owners: set[str], name: str) -> set[str]:
+    """Owners other than this package itself (it may already be in Fedora)."""
+    return {o for o in owners if o != name and not o.startswith(name + "-")}
+
+
+def _top_unowned(path: str, owners: Owners, name: str) -> str | None:
+    """The shallowest ancestor directory that nothing (else) owns, if any.
+    Directories missing from `owners` count as owned, to stay on the safe side."""
+    for parent in reversed(PurePosixPath(path).parents):
+        d = str(parent)
+        if d != "/" and d in owners and not _foreign(owners[d], name):
+            return d
+    return None
+
+
+def _pick_owner(d: str, owners: set[str]) -> str | None:
+    """The package to Require for a directory owned elsewhere, if clear."""
+    if len(owners) == 1:
+        return next(iter(owners))
+    fs = sorted((o for o in owners if o.endswith("-filesystem")), key=len)
+    if fs:
+        return fs[0]
+    # e.g. /usr/share/icons/hicolor/48x48/apps -> hicolor-icon-theme
+    parts = [x.lower() for x in PurePosixPath(d).parts[2:]]
+    named = sorted((o for o in owners if any(o.lower() == x or o.lower().startswith(x + "-")
+                                             for x in parts if len(x) > 2)), key=len)
+    return named[0] if named else None
 
 
 def macroize(path: str, name: str | None = None) -> str:
@@ -177,7 +221,14 @@ def _sort_key(entry: str) -> tuple:
     return (best if best is not None else len(_FILES_ORDER), bare)
 
 
-def harvest(paths: list[str], name: str) -> Harvest:
+def harvest(paths: list[str], name: str, owners: Owners | None = None) -> Harvest:
+    """%files entries for installed-but-unpackaged paths.
+
+    With `owners` (directory -> owning packages, from the repositories), the
+    package owns exactly the directories nothing else owns, and Requires the
+    owners of the others. Without it, a name-based heuristic decides which
+    directories to own (COLLAPSIBLE_PARENTS).
+    """
     h = Harvest()
     remaining: list[str] = []
 
@@ -237,10 +288,25 @@ def harvest(paths: list[str], name: str) -> Harvest:
     devel_entries: dict[str, None] = {}
     icon_groups: dict[tuple[str, str], set[str]] = defaultdict(set)
 
-    for path in remaining:
-        target = devel_entries if _is_devel(path, solib_stems) else main_entries
+    def target_of(path: str) -> dict[str, None]:
+        return devel_entries if _is_devel(path, solib_stems) else main_entries
 
-        if (owned := _owning_dir(path, name)):
+    grouped: dict[str, list[str]] = defaultdict(list)
+    if owners is not None:
+        for path in remaining:
+            if (top := _top_unowned(path, owners, name)):
+                grouped[top].append(path)
+        for top, files in grouped.items():
+            _own_tree(top, files, name, target_of, main_entries)
+        _directory_requires(remaining, owners, name, target_of, main_entries, h)
+    in_owned_tree = {p for files in grouped.values() for p in files}
+
+    for path in remaining:
+        if path in in_owned_tree:
+            continue
+        target = target_of(path)
+
+        if owners is None and (owned := _owning_dir(path, name)):
             if owned.startswith("/etc/"):
                 target[f"%dir {macroize(owned, name)}"] = None
                 target[f"%config(noreplace) {macroize(owned, name)}/*"] = None
@@ -275,6 +341,58 @@ def harvest(paths: list[str], name: str) -> Harvest:
     return h
 
 
+def _own_tree(top: str, files: list[str], name: str, target_of, main_entries) -> None:
+    """Own an unowned directory: wholesale (`dir/`) when all its files go to one
+    package, else `%dir` in the base package and the same decision one level down."""
+    targets = {id(target_of(f)): target_of(f) for f in files}
+    mtop = macroize(top, name)
+    if len(targets) == 1:
+        target = next(iter(targets.values()))
+        if top.startswith("/etc/"):
+            target[f"%dir {mtop}"] = None
+            target[f"%config(noreplace) {mtop}/*"] = None
+        else:
+            target[mtop + "/"] = None
+        return
+    main_entries[f"%dir {mtop}"] = None
+    children: dict[str, list[str]] = defaultdict(list)
+    for f in files:
+        rel = PurePosixPath(f).relative_to(top)
+        if len(rel.parts) == 1:
+            entry = macroize(f, name)
+            target_of(f)[f"%config(noreplace) {entry}" if f.startswith("/etc/") else entry] = None
+        else:
+            children[f"{top}/{rel.parts[0]}"].append(f)
+    for child, sub in children.items():
+        _own_tree(child, sub, name, target_of, main_entries)
+
+
+def _directory_requires(paths: list[str], owners: Owners, name: str, target_of,
+                        main_entries, h: Harvest) -> None:
+    """Requires for the owners of directories the files go into (Fedora: a
+    package must own its directories or require a package that does)."""
+    wanted: dict[str, dict[str, None]] = {"main": {}, "devel": {}}
+    unclear: dict[str, set[str]] = {}
+    for path in paths:
+        key = "main" if target_of(path) is main_entries else "devel"
+        for parent in PurePosixPath(path).parents:
+            d = str(parent)
+            others = _foreign(owners.get(d, set()), name)
+            if d == "/" or not others or "filesystem" in others:
+                continue
+            if (owner := _pick_owner(d, others)):
+                wanted[key][owner] = None
+            else:
+                unclear[d] = others
+    # -devel requires the base package, which already brings these in.
+    wanted["devel"] = {o: None for o in wanted["devel"] if o not in wanted["main"]}
+    h.requires = {k: sorted(v) for k, v in wanted.items() if v}
+    for d, others in sorted(unclear.items()):
+        shown = ", ".join(sorted(others)[:3]) + (", ..." if len(others) > 3 else "")
+        h.notes.append(f"{d} is owned by {len(others)} packages ({shown}); Require one "
+                       "of them, or co-own the directory with %dir")
+
+
 def _classify_header_only(h: Harvest) -> None:
     """Headers (plus pkg-config/CMake files and docs) and nothing else.
 
@@ -294,6 +412,9 @@ def _classify_header_only(h: Harvest) -> None:
     h.header_only = True
     h.devel = sorted(h.devel + docs, key=_sort_key)
     h.main = []
+    if h.requires:
+        h.requires = {"devel": sorted(set(h.requires.get("main", []))
+                                      | set(h.requires.get("devel", [])))}
     h.devel_noarch = not any(e.startswith("%{_libdir}") for e in h.devel)
     h.notes.append("header-only library: all files go to %{name}-devel, which provides "
                    "%{name}-static; there is no base package")

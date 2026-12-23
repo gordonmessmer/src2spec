@@ -229,3 +229,20 @@ def test_no_debuginfo_outcome(tmp_path):
     spec.write_text(SPEC)
     assert disable_debuginfo(spec) and not disable_debuginfo(spec)
     assert spec.read_text().startswith("%global debug_package %{nil}\n\nName:")
+
+
+def test_apply_harvest_directory_requires(tmp_path):
+    from src2spec.files import Harvest
+    spec = tmp_path / "hello.spec"
+    spec.write_text(SPEC.replace("Source0:        hello-1.0.tar.gz\n",
+                                 "Source0:        hello-1.0.tar.gz\n\nBuildRequires:  gcc\n"))
+    h = Harvest(main=["%{_bindir}/hello"], devel=["%{_includedir}/hello/"],
+                requires={"main": ["gnustep-filesystem"], "devel": ["gnustep-make"]})
+    changes = apply_harvest(spec, h, "hello")
+    text = spec.read_text()
+    assert "BuildRequires:  gcc\n\nRequires:       gnustep-filesystem\n\n%description" in text
+    assert ("Requires:       %{name}%{?_isa} = %{version}-%{release}\n"
+            "Requires:       gnustep-make\n") in text
+    assert "Requires: gnustep-filesystem" in changes
+    # Applying again adds nothing.
+    assert not [c for c in apply_harvest(spec, h, "hello") if "Requires" in c]
