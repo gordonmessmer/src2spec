@@ -90,6 +90,9 @@ class Harvest:
     moved_docs: list[str] = field(default_factory=list)   # main -> devel (header-only)
 
 
+# Debug files go to the automatic -debuginfo/-debugsource packages.
+DEBUG_DIRS = ("/usr/lib/debug/", "/usr/src/debug/")
+
 Owners = dict[str, set[str]]     # directory -> owning packages (empty: no owner)
 
 
@@ -278,7 +281,7 @@ def harvest(paths: list[str], name: str, owners: Owners | None = None,
     for path in paths:
         # Debug files are reported as unpackaged until their binary is listed;
         # after that they go to the automatic -debuginfo/-debugsource packages.
-        if path.startswith(("/usr/lib/debug/", "/usr/src/debug/")):
+        if path.startswith(DEBUG_DIRS):
             continue
         if path.endswith(".la"):
             line = "find %{buildroot} -name '*.la' -delete"

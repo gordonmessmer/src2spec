@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ...resolve import Want
 from . import Detection, Detector
-from .common import TOOLCHAIN_BR, read, walk_files
+from .common import TOOLCHAIN_BR, pick_options, read, walk_files
 
 # find_package() names that are CMake Find-modules (no cmake(Foo) provide exists).
 FIND_MODULES = {
@@ -64,6 +64,11 @@ def _strip_comments(text: str) -> str:
 
 def calls(text: str, command: str) -> list[list[str]]:
     """Arguments of every `command(...)` invocation (case-insensitive)."""
+    return [args for _, args in call_spans(text, command)]
+
+
+def call_spans(text: str, command: str) -> list[tuple[int, list[str]]]:
+    """(start offset, arguments) of every `command(...)` invocation."""
     result = []
     for m in re.finditer(rf"(?<![\w$]){command}\s*\(", text, flags=re.I):
         depth, i, in_str = 1, m.end(), False
@@ -76,9 +81,43 @@ def calls(text: str, command: str) -> list[list[str]]:
                 depth -= ch == ")"
             i += 1
         raw = text[m.end(): i - 1]
-        result.append([a[1:-1] if a.startswith('"') else a
-                       for a in re.findall(r'"(?:[^"\\]|\\.)*"|[^\s"]+', raw)])
+        result.append((m.start(), [a[1:-1] if a.startswith('"') else a
+                                   for a in re.findall(r'"(?:[^"\\]|\\.)*"|[^\s"]+', raw)]))
     return result
+
+
+def _if_blocks(text: str) -> list[tuple[int, int, list[str]]]:
+    """(start, end, condition words) of each if() branch: from if() to its
+    first elseif()/else() or its endif(), whichever comes first."""
+    blocks, stack = [], []
+    for start, args in sorted(
+            [(p, ("if", a)) for p, a in call_spans(text, "if")]
+            + [(p, (w, a)) for w in ("elseif", "else", "endif")
+               for p, a in call_spans(text, w)]):
+        word, words = args
+        if word == "if":
+            stack.append([start, None, words])
+        elif stack and word in ("elseif", "else"):
+            if stack[-1][1] is None:
+                stack[-1][1] = start
+        elif stack:
+            a, end, words_ = stack.pop()
+            blocks.append((a, end if end is not None else start, words_))
+    return blocks
+
+
+def _gating_option(words: list[str], options: set[str]) -> str | None:
+    """The option an if() condition switches on: `if(WITH_FOO)`,
+    `if(WITH_FOO AND ...)`, `if(${WITH_FOO})`; not `if(NOT WITH_FOO)`."""
+    for i, w in enumerate(words):
+        name = w.removeprefix("${").removesuffix("}")
+        if name in options and not (i and words[i - 1].upper() == "NOT"):
+            return name
+    return None
+
+
+def disable_arg(option: str) -> str:
+    return f"-D{option}=OFF"
 
 
 def _literal(s: str) -> bool:
@@ -137,26 +176,47 @@ class CMakeDetector(Detector):
             elif lang == "nasm":
                 brs.append("nasm")
 
+        # Dependencies inside if(<option>) blocks: disabled with -D<option>=OFF
+        # when they aren't available.
+        declared = {args[0] for text in texts
+                    for cmd in ("option", "cmake_dependent_option")
+                    for args in calls(text, cmd) if args and _literal(args[0])}
+        candidates: dict[str, list[str | None]] = {}
         for text in texts:
-            for args in calls(text, "find_package"):
-                brs += self._find_package(args, det)
+            blocks = [(a, b, opt) for a, b, words in _if_blocks(text)
+                      if (opt := _gating_option(words, declared))]
+
+            def gate(pos: int, keys: list[str]) -> None:
+                around = [(b - a, opt) for a, b, opt in blocks if a <= pos < b]
+                for key in keys:
+                    candidates.setdefault(key, []).append(min(around)[1] if around else None)
+
+            for pos, args in call_spans(text, "find_package"):
+                out = self._find_package(args, det)
+                brs += out
+                gate(pos, out)
             for cmd in ("pkg_check_modules", "pkg_search_module"):
-                for args in calls(text, cmd):
+                for pos, args in call_spans(text, cmd):
+                    mods = []
                     for mod in args[1:]:
                         if mod in _PKG_KEYWORDS or not _literal(mod):
                             continue
                         name = re.split(r"[<>=]", mod, maxsplit=1)[0]
                         if name:
-                            brs.append(f"pkgconfig({name})")
-                    brs.append("pkgconfig")
+                            mods.append(f"pkgconfig({name})")
+                    brs += mods + ["pkgconfig"]
+                    gate(pos, mods)
             for cmd, kind in (("find_library", "lib"), ("find_path", "header")):
-                for args in calls(text, cmd):
+                for pos, args in call_spans(text, cmd):
                     names = _find_names(args)
                     if names:
                         det.wants.append(Want(kind, tuple(names), f"CMake {cmd}()"))
+                        gate(pos, [f"{kind}:{n}" for n in names])
             if re.search(r"(?<!\w)(enable_testing|add_test)\s*\(", text, re.I) or \
                     re.search(r"include\s*\(\s*CTest\s*\)", text, re.I):
                 det.has_tests = True
+
+        det.extra["feature_options"] = pick_options(candidates)
 
         # Projects that hard-code install destinations ("DESTINATION lib") instead
         # of using GNUInstallDirs install to the wrong place on 64-bit Fedora.

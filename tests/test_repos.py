@@ -115,6 +115,9 @@ class FakeResolver:
     def describe(self):
         return "Rawhide"
 
+    def whatprovides(self, cap):
+        return [] if cap in self.missing else ["pkg"]
+
 
 def _det():
     det = Detection(name="meson", score=90, reason="")
@@ -190,3 +193,40 @@ def test_session_repo_reindexed_and_not_duplicated(meson_tree, tmp_path, monkeyp
     assert main(["review", str(out), "-y", "--addrepo", str(lib)]) == 1
     repos = Session.load(out).data["repos"]
     assert len(repos) == 1 and repos[0]["url"].endswith("/mock/2")
+
+
+def test_missing_buildrequires_disable_cmake_and_configure_options():
+    for name, key, option, arg in (
+            ("cmake", "cmake_args", "WITH_FOO", "-DWITH_FOO=OFF"),
+            ("autotools", "configure_args", "with-foo", "--without-foo")):
+        det = Detection(name=name, score=90, reason="")
+        det.buildrequires = ["gcc", "pkgconfig(libfoo)"]
+        det.extra["feature_options"] = {"pkgconfig(libfoo)": option}
+        _resolve_buildrequires(det, FakeResolver({"pkgconfig(libfoo)"}),
+                               Prompter(interactive=False))
+        assert det.buildrequires == ["gcc"]
+        assert det.extra[key] == [arg]
+
+
+def test_log_error_disables_configure_option(tmp_path):
+    from src2spec.cli import _suggest_from_log
+    from src2spec.mock import BuildResult, Outcome
+    tree = tmp_path / "src"
+    tree.mkdir()
+    (tree / "configure.ac").write_text(
+        "AC_INIT([foo], [1.0])\nAC_ARG_WITH([foo], [x])\n"
+        "AS_IF([test \"x$with_foo\" != xno], [PKG_CHECK_MODULES([FOO], [libfoo])])\n")
+    spec = tmp_path / "foo.spec"
+    spec.write_text("Name: foo\n%build\n%configure\n%make_build\n")
+    resultdir = tmp_path / "out"
+    resultdir.mkdir()
+    (resultdir / "build.log").write_text("configure: error: Package requirements "
+                                         "(libfoo) were not met:\nNo package 'libfoo' found\n")
+    result = BuildResult(Outcome.FAILED, resultdir, 1)
+    tried = []
+    assert _suggest_from_log(result, spec, tree, FakeResolver({"pkgconfig(libfoo)"}),
+                             Prompter(interactive=False), tried, "autotools")
+    assert "%configure --without-foo\n" in spec.read_text()
+    # Not offered again.
+    assert not _suggest_from_log(result, spec, tree, FakeResolver({"pkgconfig(libfoo)"}),
+                                 Prompter(interactive=False), tried, "autotools")

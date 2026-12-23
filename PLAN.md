@@ -138,9 +138,16 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
   into Requires; a scan for common commands could propose them.
 - When `%check` is disabled, drop BuildRequires that were only added for it
   (earlyoom keeps `golang` after its network-dependent Go tests are disabled).
-- Autotools/CMake equivalent of Meson feature disabling: map unavailable
-  dependencies to `--without-foo`/`--disable-foo` (AC_ARG_WITH/AC_ARG_ENABLE) or
-  `-DWITH_FOO=OFF` (option()).
+- ✅ Autotools/CMake equivalent of Meson feature disabling: dependencies are
+  mapped to `--without-foo`/`--disable-foo` when checked in an
+  AC_ARG_WITH/AC_ARG_ENABLE action or an if/AS_IF testing its variable, and to
+  `-DWITH_FOO=OFF` inside `if(WITH_FOO)` (option()/cmake_dependent_option()).
+  A dependency maps only to one clear option: not when it's also checked
+  unconditionally, and with several gating options only to the one named
+  after it (curl: openssl -> CURL_USE_OPENSSL, not CURL_USE_SCHANNEL). Build
+  options like `--enable-static` don't count (htop checks static-link
+  libraries under it). Used both at detection and for dependencies a build
+  log names.
 - Prune BuildRequires that configure probed but didn't use (tmux's ncurses
   alternatives) by comparing config.log / root.log after a successful build.
 - Dependencies Fedora has retired (the_silver_searcher's last release needs

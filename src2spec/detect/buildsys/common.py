@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Iterator
 
@@ -42,6 +43,33 @@ def languages_from_sources(tree: Path) -> list[str]:
     if found & FORTRAN_SUFFIXES:
         langs.append("fortran")
     return langs
+
+
+def pick_options(candidates: dict[str, list[str | None]]) -> dict[str, str]:
+    """Dependency -> the one build option that gates it.
+
+    `candidates` lists, for each dependency, the option gating each place
+    it's checked (None where nothing gates it). A dependency that's also
+    checked unconditionally has no option that removes it; one gated by
+    several options keeps the option named after it, if exactly one is
+    (curl: openssl -> CURL_USE_OPENSSL, not CURL_USE_SCHANNEL), else none."""
+    out = {}
+    for key, opts in candidates.items():
+        if None in opts:
+            continue
+        opts = list(dict.fromkeys(opts))
+        if len(opts) == 1:
+            out[key] = opts[0]
+            continue
+        dep = _norm(re.sub(r"^\w+[(:]|\)$", "", key).split("/")[0].split(".")[0])
+        named = [o for o in opts if dep and dep in _norm(o)]
+        if len(named) == 1:
+            out[key] = named[0]
+    return out
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower()).removeprefix("lib")
 
 
 def read(path: Path, limit: int = 2_000_000) -> str:

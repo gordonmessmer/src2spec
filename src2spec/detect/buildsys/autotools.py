@@ -7,13 +7,18 @@ from pathlib import Path
 
 from . import Detection, Detector
 from ...resolve import Want
-from .common import read, walk_files
+from .common import pick_options, read, walk_files
 
 _OPS = {">=", "<=", "=", ">", "<", "!="}
 
 
 def m4_calls(text: str, macro: str) -> list[list[str]]:
     """Arguments of every MACRO(...) call, m4 quotes ([ ]) removed."""
+    return [args for _, _, args in m4_call_ranges(text, macro)]
+
+
+def m4_call_ranges(text: str, macro: str) -> list[tuple[int, int, list[str]]]:
+    """(start, end, args) for every MACRO(...) call, m4 quotes ([ ]) removed."""
     out = []
     for m in re.finditer(rf"(?<!\w){macro}\s*\(", text):
         depth, bracket, i = 1, 0, m.end()
@@ -45,14 +50,13 @@ def m4_calls(text: str, macro: str) -> list[list[str]]:
             buf.append(ch)
             i += 1
         args.append("".join(buf).strip())
-        out.append(args)
+        out.append((m.start(), i + 1, args))
     return out
 
 
 def m4_call_spans(text: str, macro: str) -> list[tuple[int, list[str]]]:
     """(start offset, args) for each MACRO(...) call."""
-    starts = [m.start() for m in re.finditer(rf"(?<!\w){macro}\s*\(", text)]
-    return list(zip(starts, m4_calls(text, macro)))
+    return [(start, args) for start, _, args in m4_call_ranges(text, macro)]
 
 
 def conditional_ranges(text: str) -> list[tuple[int, int]]:
@@ -83,6 +87,73 @@ def conditional_ranges(text: str) -> list[tuple[int, int]]:
 
 def _in_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
     return any(a <= pos < b for a, b in ranges)
+
+
+def feature_options(text: str) -> dict[str, str]:
+    """Dependency -> the AC_ARG_WITH/AC_ARG_ENABLE option that gates it
+    ("pkgconfig(foo)", "lib:foo" or "header:foo.h" -> "with-foo"/"enable-foo").
+
+    A check is gated when it sits in the option's action arguments, or in an
+    if/case/AS_IF block whose condition tests the option's variable
+    ($with_foo, $enable_foo, or a variable the action sets from $withval or
+    $enableval). The innermost such block wins. Options that don't select
+    features (--enable-static, --enable-debug, ...) don't count."""
+    variables: dict[str, str] = {}      # shell variable -> option
+    spans: list[tuple[int, int, str]] = []
+    for macro, kind in (("AC_ARG_WITH", "with"), ("AC_ARG_ENABLE", "enable")):
+        for start, end, args in m4_call_ranges(text, macro):
+            if not args or not re.fullmatch(r"[\w-]+", args[0]) or \
+                    args[0] in _GENERIC_OPTIONS:
+                continue
+            option = f"{kind}-{args[0]}"
+            variables[f"{kind}_{args[0].replace('-', '_')}"] = option
+            for m in re.finditer(r"(\w+)=\"?\$\{?(?:withval|enableval)\b", " ".join(args[2:])):
+                variables[m[1]] = option
+            spans.append((start, end, option))
+    if not variables:
+        return {}
+    for a, b in conditional_ranges(text):
+        nl = text.find("\n", a)
+        condition = text[a:nl if nl != -1 else len(text)]
+        for m in re.finditer(r"\$\{?(\w+)", condition):
+            if m[1] in variables:
+                spans.append((a, b, variables[m[1]]))
+                break
+
+    def option_at(pos: int) -> str | None:
+        around = [(b - a, opt) for a, b, opt in spans if a <= pos < b]
+        return min(around)[1] if around else None
+
+    candidates: dict[str, list[str | None]] = {}
+    for macro, idx in (("PKG_CHECK_MODULES", 1), ("PKG_CHECK_EXISTS", 0),
+                       ("PKG_CHECK_MODULES_STATIC", 1)):
+        for pos, args in m4_call_spans(text, macro):
+            if len(args) > idx:
+                for mod in pkg_modules(args[idx]):
+                    candidates.setdefault(f"pkgconfig({mod})", []).append(option_at(pos))
+    for macro, idx, kind in (("AC_CHECK_LIB", 0, "lib"), ("AC_SEARCH_LIBS", 1, "lib"),
+                             ("AC_CHECK_HEADER", 0, "header"),
+                             ("AC_CHECK_HEADERS", 0, "header")):
+        for pos, args in m4_call_spans(text, macro):
+            if len(args) > idx:
+                for name in args[idx].split():
+                    if re.fullmatch(r"[\w./+-]+", name):
+                        candidates.setdefault(f"{kind}:{name}", []).append(option_at(pos))
+    return pick_options(candidates)
+
+
+# Options that change how things are built, not which features are: a
+# dependency checked under them can't be dropped by disabling them.
+_GENERIC_OPTIONS = {"static", "shared", "debug", "werror", "maintainer-mode",
+                    "silent-rules", "dependency-tracking", "option-checking",
+                    "fast-install", "libtool-lock", "pic", "largefile", "rpath",
+                    "asan", "ubsan", "sanitizers", "coverage", "profiling"}
+
+
+def disable_arg(option: str) -> str:
+    """with-foo -> --without-foo, enable-foo -> --disable-foo"""
+    kind, _, name = option.partition("-")
+    return f"--without-{name}" if kind == "with" else f"--disable-{name}"
 
 
 def pkg_modules(spec: str) -> list[str]:
@@ -180,7 +251,8 @@ class AutotoolsDetector(Detector):
                     mods = [f"pkgconfig({m})" for m in pkg_modules(args[idx])]
                     brs += mods
                     # An ACTION-IF-NOT-FOUND argument means the check may fail.
-                    if macro != "PKG_CHECK_EXISTS" and len(args) > 3 and args[3].strip():
+                    if mods and macro != "PKG_CHECK_EXISTS" and len(args) > 3 \
+                            and args[3].strip():
                         det.notes.append(f"optional/alternative: {', '.join(mods)}")
         if re.search(r"\bAM_GNU_GETTEXT\b|\bIT_PROG_INTLTOOL\b", text):
             brs.append("gettext")
@@ -210,6 +282,8 @@ class AutotoolsDetector(Detector):
                     for h in words(args[0]):
                         wants.append(Want("header", (h,), f"configure.ac {macro}"))
         det.wants = list(dict.fromkeys(wants))
+        det.extra["feature_options"] = feature_options(text)
+        det.extra["configure_args"] = []
 
         for am in walk_files(tree, names={"Makefile.am"}):
             amt = read(am)

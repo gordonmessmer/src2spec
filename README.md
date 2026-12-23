@@ -94,8 +94,9 @@ explanatory comment.
 Each spec change is shown as a diff. You can accept it, reject it, or edit
 the resulting spec in `$EDITOR`. Proposed lists work the same way: you can
 accept, reject, or edit them one item per line. This covers suggested
-BuildRequires, BuildRequires to remove, Meson options to disable and
-spelling filters. Routine changes, such as turning off debuginfo for a
+BuildRequires, BuildRequires to remove, build options to disable (Meson
+features, `--without-foo`/`--disable-foo` for configure, `-DWITH_FOO=OFF` for
+CMake) and spelling filters. Routine changes, such as turning off debuginfo for a
 header-only library, are applied with the diff shown. `--review-all` asks
 about those too. `-y` accepts everything. `--max-iterations` limits the
 number of builds.

@@ -3,7 +3,7 @@
 {% if bs.autoreconf %}
 autoreconf -fiv
 {% endif %}
-%configure{{ " --disable-static" if bs.libtool else "" }}
+%configure{{ " --disable-static" if bs.libtool else "" }}{{ (" " + bs.configure_args | join(" ")) if bs.configure_args else "" }}
 %make_build
 {%- endblock %}
 {% block install %}

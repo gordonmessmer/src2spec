@@ -340,3 +340,83 @@ def test_makefile_git_version_and_unitdir(tmp_path):
     assert det.extra["make_vars"] == ["VERSION=%{version}", "PREFIX=%{_prefix}",
                                       "SYSTEMDUNITDIR=%{_unitdir}"]
     assert "systemd-rpm-macros" in det.buildrequires
+
+
+CONFIGURE_AC = """\
+AC_INIT([foo], [1.0])
+AC_PROG_CC
+AC_ARG_WITH([gnutls], [AS_HELP_STRING([--with-gnutls], [TLS])], [], [with_gnutls=check])
+AS_IF([test "x$with_gnutls" != xno], [
+  PKG_CHECK_MODULES([GNUTLS], [gnutls >= 3.0])
+])
+AC_ARG_ENABLE([seccomp], [AS_HELP_STRING([--enable-seccomp], [x])],
+  [use_seccomp=$enableval], [use_seccomp=yes])
+if test "$use_seccomp" = yes; then
+  AC_CHECK_LIB([seccomp], [seccomp_init], [], [AC_MSG_ERROR([no seccomp])])
+fi
+AC_ARG_WITH([readline], [AS_HELP_STRING([--with-readline], [x])],
+  [PKG_CHECK_MODULES([RL], [readline])])
+PKG_CHECK_MODULES([GLIB], [glib-2.0])
+"""
+
+
+def test_autotools_feature_options(tmp_path):
+    from src2spec.detect.buildsys.autotools import disable_arg
+    _write(tmp_path, {"configure.ac": CONFIGURE_AC})
+    [det] = detect_build_systems(tmp_path)
+    assert det.extra["feature_options"] == {
+        "pkgconfig(gnutls)": "with-gnutls", "pkgconfig(readline)": "with-readline",
+        "lib:seccomp": "enable-seccomp"}
+    assert disable_arg("with-gnutls") == "--without-gnutls"
+    assert disable_arg("enable-seccomp") == "--disable-seccomp"
+    det.extra["configure_args"] = ["--without-gnutls"]
+    assert "%configure --without-gnutls\n" in render(_ctx(det))
+
+
+CMAKELISTS = """\
+project(foo C)
+option(WITH_SYSTEMD "systemd support" ON)
+option(USE_BUNDLED_ZLIB "bundled zlib" OFF)
+find_package(PkgConfig REQUIRED)
+if(WITH_SYSTEMD AND UNIX)
+  pkg_check_modules(SYSTEMD REQUIRED libsystemd)
+  find_library(CAP_LIB NAMES cap)
+endif()
+if(NOT USE_BUNDLED_ZLIB)
+  find_package(ZLIB REQUIRED)
+else()
+  add_subdirectory(zlib)
+endif()
+if(${WITH_SYSTEMD})
+  message("x")
+else()
+  find_package(Foo REQUIRED)
+endif()
+find_package(Bar REQUIRED)
+"""
+
+
+def test_cmake_feature_options(tmp_path):
+    _write(tmp_path, {"CMakeLists.txt": CMAKELISTS})
+    [det] = detect_build_systems(tmp_path)
+    # Not: ZLIB (under NOT ...), Foo (the else() branch), Bar (unconditional).
+    assert det.extra["feature_options"] == {"pkgconfig(libsystemd)": "WITH_SYSTEMD",
+                                            "lib:cap": "WITH_SYSTEMD"}
+    det.extra["cmake_args"] = ["-DWITH_SYSTEMD=OFF"]
+    assert "%cmake -DWITH_SYSTEMD=OFF\n" in render(_ctx(det))
+
+
+def test_feature_options_need_one_clear_option(tmp_path):
+    from src2spec.detect.buildsys.common import pick_options
+    assert pick_options({"pkgconfig(openssl)": ["CURL_USE_SCHANNEL", "CURL_USE_OPENSSL"],
+                         "pkgconfig(zlib)": ["WITH_A", "WITH_B"],
+                         "lib:z": ["with-zlib", None],
+                         "lib:cap": ["enable-caps", "enable-caps"]}) == \
+        {"pkgconfig(openssl)": "CURL_USE_OPENSSL", "lib:cap": "enable-caps"}
+    # Checks under --enable-static (extra libraries for static linking) aren't
+    # features that disabling an option removes.
+    _write(tmp_path, {"configure.ac": "AC_INIT([x], [1])\nAC_ARG_ENABLE([static], [x])\n"
+                      "if test \"$enable_static\" = yes; then\n"
+                      "  AC_SEARCH_LIBS([lzma_code], [lzma], [], [AC_MSG_ERROR([x])])\nfi\n"})
+    [det] = detect_build_systems(tmp_path)
+    assert det.extra["feature_options"] == {}

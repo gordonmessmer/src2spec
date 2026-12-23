@@ -20,15 +20,16 @@ from .detect.license import detect_licenses
 from .detect.fedora import check_fedora
 from .detect.registry import find_registry_matches
 from .detect.buildsys import available_names, detect_build_systems
-from .files import ancestor_dirs, harvest, owned_elsewhere, undo_header_only
+from .files import (DEBUG_DIRS, ancestor_dirs, harvest, owned_elsewhere,
+                    undo_header_only)
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
 from .report import EXIT_FAILED, EXIT_OK, EXIT_STOPPED, Report
 from .repos import ExtraRepo, RepoError, copr_url, resolve_repo, source_key
 from . import review as rv
 from .logparse import analyze, failed_tests, network_failure
-from .resolve import Resolver, resolve_want
-from .spec.edit import (add_buildrequires, add_meson_args, apply_harvest,
+from .resolve import Resolver, Want, resolve_want
+from .spec.edit import (add_buildrequires, add_macro_args, apply_harvest,
                         disable_debuginfo,
                         buildrequires, disable_tests, ignore_test_failures,
                         skip_tests,
@@ -372,7 +373,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     for note in det.notes:
         log(f"  note: {note}")
     resolver = Resolver(available=False if args.no_resolve else None, extra_repos=repos)
-    disabled_before = list(det.extra.get("meson_args", []))
+    disabled_before = list(_build_args(det))
     _resolve_buildrequires(det, resolver, prompter)
     _review_buildrequires(det, prompter, disabled_before)
     ctx = _make_context(session, acq, det, tree)
@@ -661,7 +662,8 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
         log(result.log_tail())
         log(f"\nFull logs: {result.resultdir}")
         if _suggest_from_log(result, spec, Path(session.data["acquired"]["tree"]),
-                             resolver, prompter, tried):
+                             resolver, prompter, tried,
+                             session.facts.value("build_system", "")):
             session.save()
             continue
         return 1, result
@@ -682,7 +684,8 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
         log("\n%check failed. Last lines of the log:\n")
         log(result.log_tail())
         log(f"\nFull logs: {result.resultdir}")
-        if _suggest_from_log(result, spec, tree, resolver, prompter, tried):
+        if _suggest_from_log(result, spec, tree, resolver, prompter, tried,
+                             session.facts.value("build_system", "")):
             session.save()
             continue
         if not _handle_test_failures(result, spec, prompter):
@@ -822,25 +825,26 @@ def _handle_network_tests(text: str, spec: Path, prompter: Prompter) -> bool:
 
 
 def _suggest_from_log(result, spec: Path, tree: Path, resolver: Resolver,
-                      prompter: Prompter, tried: list[str]) -> bool:
+                      prompter: Prompter, tried: list[str], build_system: str = "") -> bool:
     """Offer BuildRequires for missing dependencies found in the log; True if added."""
     text = result.build_log.read_text(errors="replace") if result.build_log.is_file() else ""
     existing = set(buildrequires(spec))
     proposals: list[tuple[str, str]] = []
-    unavailable: list[tuple[str, str]] = []
+    unavailable: list[tuple[Want, str]] = []
     for finding in analyze(text):
         br, why = resolve_want(finding.want, resolver)
         if br and br not in existing and br not in tried and \
                 br not in (p[0] for p in proposals):
             proposals.append((br, finding.evidence))
         elif not br and "toolchain" not in why:
-            unavailable.append((" or ".join(finding.want.names), finding.evidence))
-    if not proposals and unavailable and _disable_from_log(spec, tree, unavailable,
-                                                            prompter, tried):
+            unavailable.append((finding.want, finding.evidence))
+    if not proposals and unavailable and _disable_from_log(spec, tree, build_system,
+                                                            unavailable, prompter, tried):
         return True
     if not proposals:
-        for name, evidence in unavailable:
-            log(f"\nMissing dependency {name} is not in {resolver.describe()}")
+        for want, evidence in unavailable:
+            log(f"\nMissing dependency {' or '.join(want.names)} is not in "
+                f"{resolver.describe()}")
             log(f"    from: {evidence[:100]}")
         if unavailable:
             log("Build it first (then pass its repository or session with --addrepo), "
@@ -861,25 +865,67 @@ def _suggest_from_log(result, spec: Path, tree: Path, resolver: Resolver,
     return bool(added)
 
 
-def _disable_from_log(spec: Path, tree: Path, unavailable: list[tuple[str, str]],
-                      prompter: Prompter, tried: list[str]) -> bool:
-    """For Meson errors on unavailable dependencies, offer to disable the option."""
-    from .detect.buildsys.meson import disable_arg, option_for_error, option_types
-    types = option_types(tree)
-    for name, evidence in unavailable:
-        opt = option_for_error(tree, evidence)
+# Build systems whose dependencies can be switched off with an option:
+# name -> (Detection.extra key for the arguments, the %macro that takes them,
+# how messages name the options).
+_BUILD_ARGS = {"meson": ("meson_args", "meson", "Meson"),
+               "cmake": ("cmake_args", "cmake", "CMake"),
+               "autotools": ("configure_args", "configure", "configure")}
+
+
+def _build_args(det) -> list[str]:
+    return det.extra.get(_BUILD_ARGS[det.name][0], []) if det.name in _BUILD_ARGS else []
+
+
+def _disable_arg(det, option: str) -> str | None:
+    """-Dfoo=disabled (Meson), -DFOO=OFF (CMake), --without-foo (configure)."""
+    from .detect.buildsys import autotools, cmake, meson
+    if det.name == "meson":
+        return meson.disable_arg(option, det.extra.get("option_types", {}))
+    if det.name == "cmake":
+        return cmake.disable_arg(option)
+    if det.name == "autotools":
+        return autotools.disable_arg(option)
+    return None
+
+
+def _option_for(det, want: Want) -> str | None:
+    """The build option gating a dependency, from the detector's map."""
+    options = det.extra.get("feature_options", {})
+    for n in want.names:
+        for key in (n, f"pkgconfig({n})", f"cmake({n})", f"{want.kind}:{n}"):
+            if key in options:
+                return options[key]
+    return None
+
+
+def _disable_from_log(spec: Path, tree: Path, build_system: str,
+                      unavailable: list[tuple[Want, str]], prompter: Prompter,
+                      tried: list[str]) -> bool:
+    """For errors on unavailable dependencies, offer to disable the build option
+    that pulls them in."""
+    det = next((d for d in detect_build_systems(tree) if d.name == build_system), None)
+    if det is None or det.name not in _BUILD_ARGS:
+        return False
+    _, macro, label = _BUILD_ARGS[det.name]
+    for want, evidence in unavailable:
+        opt = None
+        if det.name == "meson":
+            from .detect.buildsys.meson import option_for_error
+            opt = option_for_error(tree, evidence)
+        opt = opt or _option_for(det, want)
         if not opt:
             continue
-        arg = disable_arg(opt, types)
+        arg = _disable_arg(det, opt)
         if arg in tried:
             continue
-        log(f"\n{name} is not in the configured repositories; it is controlled by the "
-            f"Meson option {opt!r}.")
+        log(f"\n{' or '.join(want.names)} is not in the configured repositories; it is "
+            f"controlled by the {label} option {opt!r}.")
         log(f"    from: {evidence[:100]}")
         before = spec.read_text()
         tried.append(arg)
-        if add_meson_args(spec, [arg]) and \
-                prompter.review_change(spec, before, f"Add {arg} to %meson and rebuild?"):
+        if add_macro_args(spec, macro, [arg]) and \
+                prompter.review_change(spec, before, f"Add {arg} to %{macro} and rebuild?"):
             return True
     return False
 
@@ -912,7 +958,8 @@ def _harvest_round(session: Session, spec: Path, name: str, result, runner, reso
     listed = listed_paths(spec)
     ignored = session.data.setdefault("ignored_empty_dirs", [])
     empties = [d for d in (runner.empty_dirs() or [])
-               if d not in ignored and not listed.covers(d)]
+               if d not in ignored and not listed.covers(d)
+               and not (d + "/").startswith(DEBUG_DIRS)]
     if not result.unpackaged and not empties:
         return None
     owners = None
@@ -1014,8 +1061,8 @@ def _resolve_buildrequires(det, resolver: Resolver, prompter: Prompter | None = 
     # come from a repository the lookups don't know about. Keep it by default
     # when extra repositories are configured; plain Rawhide removes it.
     log(f"\nNothing in {where} provides these BuildRequires:")
-    question = ("Keep them anyway? (Reject removes them; for Meson, the options "
-                "that need them are disabled)")
+    question = ("Keep them anyway? (Reject removes them, and disables the build "
+                "options that need them)")
     default = "a" if resolver.extra_repos else "r"
     keep = (prompter.review_list(question, missing, default=default) if prompter
             else (missing if default == "a" else None)) or []
@@ -1031,16 +1078,16 @@ def _resolve_buildrequires(det, resolver: Resolver, prompter: Prompter | None = 
 
 
 def _review_buildrequires(det, prompter: Prompter, disabled_before: list[str]) -> None:
-    """Let the user adjust Meson options disabled for unavailable dependencies,
+    """Let the user adjust build options disabled for unavailable dependencies,
     and (with --review-all) the BuildRequires list."""
-    args = det.extra.get("meson_args", [])
+    args = _build_args(det)
     new = [a for a in args if a not in disabled_before]
     if new:
-        log("\nThese Meson options will be disabled because their dependencies aren't "
-            "available:")
+        log(f"\nThese {_BUILD_ARGS[det.name][2]} options will be disabled because their "
+            "dependencies aren't available:")
         keep = prompter.review_list("Disable them?", new) or []
-        det.extra["meson_args"] = [a for a in args if a not in new or a in keep] + \
-            [a for a in keep if a not in args]
+        det.extra[_BUILD_ARGS[det.name][0]] = \
+            [a for a in args if a not in new or a in keep] + [a for a in keep if a not in args]
     if prompter.review_all:
         log("\nBuildRequires:")
         chosen = prompter.review_list("BuildRequires", det.buildrequires,
@@ -1050,12 +1097,11 @@ def _review_buildrequires(det, prompter: Prompter, disabled_before: list[str]) -
 
 
 def _disable_option(det, option: str) -> bool:
-    """Add a -D<option>=disabled argument for Meson builds; True if added."""
-    if det.name != "meson":
+    """Add the argument that disables a build option; True if it's there now."""
+    arg = _disable_arg(det, option)
+    if arg is None:
         return False
-    from .detect.buildsys.meson import disable_arg
-    arg = disable_arg(option, det.extra.get("option_types", {}))
-    args = det.extra.setdefault("meson_args", [])
+    args = det.extra.setdefault(_BUILD_ARGS[det.name][0], [])
     if arg not in args:
         args.append(arg)
     return True
