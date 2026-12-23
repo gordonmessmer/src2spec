@@ -183,10 +183,15 @@ Spec changes (`Prompter.review_change`: diff, then accept / edit the result in
 - [x] Routine changes (debuginfo off for header-only builds, the test
       handling chosen at the prompt) show the diff and are only asked about
       with `--review-all`.
-- [ ] Source0 / `%autosetup -n` / URL macroization and the packager name:
-      shown with the metadata rather than only in the written spec. (Computed
-      after confirmation, with side effects: the tarball is copied under the
-      expanded Source0 name, so an edit has to rename it too.)
+- [x] Source0 / `%autosetup -n` / URL macroization: not prompted. Unlike
+      the other metadata, Source0 isn't guessed; it follows from the input.
+      For a different Source0, start from that URL. Local directories and
+      archives get a warning that Source0 must become an upstream URL before
+      submitting, and how to get there. (A `--source-url` that checked a local
+      tree against a release archive was tried and dropped: when the URL
+      exists, `src2spec new URL` does the same with fewer steps.) The
+      packager name only appears with `--no-autospec` and comes from
+      `rpmdev-packager`, the standard place to set it.
 
 ## Package sources beyond Rawhide (Copr stacks, local chains)
 

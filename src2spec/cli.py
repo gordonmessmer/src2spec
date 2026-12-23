@@ -1236,8 +1236,9 @@ def _finalize_source0(session: Session, acq: Acquired, macros: dict[str, str]) -
         filename = f"{name}-{version}.tar.gz"
         with tarfile.open(outdir / filename, "w:gz") as tf:
             tf.add(acq.tree, arcname=f"{name}-{version}")
-        log(f"  warning: created {filename} from a local directory; replace Source0 "
-            "with an upstream URL before submitting")
+        log(f"  warning: created {filename} from a local directory. Before submitting, "
+            "Source0 must be an upstream URL: once upstream publishes a release, start "
+            "again from it (`src2spec new URL`) or edit Source0")
         return "%{name}-%{version}.tar.gz"
 
     template = acq.source0 or Path(acq.archive).name
@@ -1249,8 +1250,9 @@ def _finalize_source0(session: Session, acq: Acquired, macros: dict[str, str]) -
     elif acq.kind == "archive-url":
         template = _local_file_name(_macroize_url(template, macros), macros)
     elif acq.kind == "local-archive":
-        log("  warning: Source0 is a local file; replace it with an upstream URL "
-            "before submitting")
+        log("  warning: Source0 is a local file. Before submitting, Source0 must be an "
+            "upstream URL: start again from the release URL (`src2spec new URL`) or "
+            "edit Source0")
 
     target = outdir / source_filename(expand(template, macros))
     if Path(acq.archive).resolve() != target.resolve():
