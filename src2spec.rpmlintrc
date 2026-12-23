@@ -1,0 +1,2 @@
+# Tool names in %description.
+addFilter(r"spelling-error .*('qmake'|'rpmlint')")

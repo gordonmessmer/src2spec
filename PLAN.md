@@ -7,8 +7,8 @@ language registry, guided by mock and fedora-review.
 
 - **Language:** Python (3.12+). Builds on `python3-rpm`, packit's `specfile`,
   Jinja2 for templates.
-- **Target:** Fedora Rawhide only, to start (`fedora-rawhide-x86_64` mock root).
-  EPEL/stable branches later.
+- **Target:** Fedora Rawhide by default (`fedora-rawhide-x86_64` mock root).
+  No target-specific behavior: other targets come from the mock root.
 - **Release/changelog:** rpmautospec (`%autorelease` / `%autochangelog`) by
   default; `--no-autospec` produces `Release: 1%{?dist}` and a `%changelog`.
 - **Interactivity:** every discovered value is a *fact* with a source and a
@@ -88,7 +88,7 @@ src2spec/
 | **M5** ✅ | rpmlint/fedora-review integration, rules table, resume | Full loop end-to-end |
 | **M6** ✅ | Registry detection/handoff; already-packaged check | Correctly redirects a PyPI/crates.io project |
 | **M7** ✅ | Ask when several build systems match; header-only libraries (`-devel`-only layout); qmake (Qt 5/6); plain scripts (no build system) | A header-only library, a Qt application and a script-only project each build in mock |
-| **M8** | Non-interactive/CI polish, EPEL targets, package src2spec itself, docs | |
+| **M8** ✅ | Non-interactive/CI polish (TTY check, exit codes, `--report`), package src2spec itself (spec, man page), README | src2spec's own spec builds in mock; a CI run can tell success, failure and a deliberate stop apart |
 
 ## Build systems added in M7
 
@@ -113,6 +113,10 @@ src2spec/
 
 ## Not planned
 
+- **EPEL / other targets as special cases:** src2spec avoids
+  target-specific behavior; the mock root (`--mock-root`) defines the target.
+  Resolving dependencies through the mock root (see "Package sources beyond
+  Rawhide") makes other targets work generically, without EPEL-specific code.
 - **Zig, waf, SCons:** not worth the effort for now. Few active projects use
   waf or SCons, and both describe builds in Python (`wscript`, `SConstruct`)
   that src2spec won't run on the host, so it could only offer a skeleton spec

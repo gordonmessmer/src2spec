@@ -120,3 +120,26 @@ def test_competing_build_systems_non_interactive(meson_tree, tmp_path):
     assert main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
                  "--summary", "S", "--url", "https://e.org"]) == 0
     assert "%meson" in (out / "hello.spec").read_text()
+
+
+def test_non_tty_requires_non_interactive(meson_tree, tmp_path, monkeypatch, capsys):
+    from src2spec import cli
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
+    out = tmp_path / "out"
+    args = ["new", str(meson_tree), "-o", str(out), "--no-build", "--no-resolve",
+            "--summary", "S", "--url", "https://e.org"]
+    assert main(args) == 1
+    assert "pass -y/--non-interactive" in capsys.readouterr().err
+    assert main(args + ["-y"]) == 0
+
+
+def test_report_success(meson_tree, tmp_path):
+    import json
+    out = tmp_path / "out"
+    rep = tmp_path / "report.json"
+    assert main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
+                 "--summary", "S", "--url", "https://e.org", "--report", str(rep)]) == 0
+    r = json.loads(rep.read_text())
+    assert r["status"] == "success" and r["command"] == "new"
+    assert r["spec"] == str(out / "hello.spec") and r["build"] is None
+    assert r["format_version"] == 1

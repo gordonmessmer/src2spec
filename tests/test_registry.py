@@ -128,8 +128,12 @@ def test_cli_handoff_non_interactive(meson_tree, tmp_path, monkeypatch):
     out = tmp_path / "out"
     args = ["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
             "--summary", "S", "--url", "https://e.org"]
-    assert main(args) == 1
+    assert main(args + ["--report", str(tmp_path / "r.json")]) == 3
     assert not (out / "hello.spec").exists()
+    import json
+    r = json.loads((tmp_path / "r.json").read_text())
+    assert r["status"] == "stopped" and r["exit_code"] == 3
+    assert r["handoff"]["tool"] == "pyp2spec" and r["spec"] is None
     assert main(args + ["--no-registry-check"]) == 0
     assert (out / "hello.spec").exists()
 
@@ -142,7 +146,7 @@ def test_cli_fedora_check_interactive_stop(meson_tree, tmp_path, monkeypatch):
     out = tmp_path / "out"
     rc = main(["new", str(meson_tree), "-o", str(out), "--no-build", "--no-resolve",
                "--review-all", "--summary", "S", "--url", "https://e.org"])
-    assert rc == 0 and not (out / "hello.spec").exists()
+    assert rc == 3 and not (out / "hello.spec").exists()
 
 
 def test_cli_handoff_runs_tool(meson_tree, tmp_path, monkeypatch):

@@ -4,13 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "src2spec"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Generate idiomatic Fedora RPM specs for software outside language registries"
-readme = "PLAN.md"
+readme = "README.md"
 license = "0BSD"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = ["jinja2>=3.1", "specfile>=0.30"]
+
+[project.urls]
+Homepage = "https://github.com/gordonmessmer/src2spec"
 
 [project.optional-dependencies]
 test = ["pytest"]
@@ -20,6 +23,9 @@ src2spec = "src2spec.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["src2spec*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "src2spec.__version__"}
 
 [tool.setuptools.package-data]
 "src2spec.spec" = ["templates/*.j2"]

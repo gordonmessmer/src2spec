@@ -10,6 +10,8 @@ def offline(monkeypatch):
     from src2spec.detect.fedora import FedoraStatus
     monkeypatch.setattr(cli, "find_registry_matches", lambda *a, **k: [])
     monkeypatch.setattr(cli, "check_fedora", lambda *a, **k: FedoraStatus())
+    # pytest's stdin isn't a terminal; interactive tests feed input() instead.
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
 
 
 @pytest.fixture

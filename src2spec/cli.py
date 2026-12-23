@@ -20,6 +20,7 @@ from .detect.buildsys import available_names, detect_build_systems
 from .files import harvest
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
+from .report import EXIT_FAILED, EXIT_OK, EXIT_STOPPED, Report
 from . import review as rv
 from .logparse import analyze, failed_tests, network_failure
 from .resolve import Resolver, resolve_want
@@ -66,7 +67,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    new = sub.add_parser("new", help="start a new spec from a URL or path")
+    new = sub.add_parser("new", help="start a new spec from a URL or path",
+                         epilog=EPILOG,
+                         formatter_class=argparse.RawDescriptionHelpFormatter)
     new.add_argument("source", help="git repository URL, archive URL, local archive "
                                     "or local directory")
     new.add_argument("-o", "--outdir", type=Path,
@@ -101,7 +104,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_build_args(mode)
     new.set_defaults(func=cmd_new)
 
-    build = sub.add_parser("build", help="build in mock, harvesting the file list")
+    build = sub.add_parser("build", help="build in mock, harvesting the file list",
+                           epilog=EPILOG,
+                           formatter_class=argparse.RawDescriptionHelpFormatter)
     build.add_argument("outdir", type=Path, nargs="?", default=Path.cwd(),
                        help="session directory (default: current directory)")
     build.add_argument("-y", "--non-interactive", action="store_true",
@@ -110,7 +115,8 @@ def build_parser() -> argparse.ArgumentParser:
     build.set_defaults(func=cmd_build)
 
     review = sub.add_parser("review", help="run rpmlint and fedora-review on the last "
-                                           "successful build")
+                                           "successful build", epilog=EPILOG,
+                            formatter_class=argparse.RawDescriptionHelpFormatter)
     review.add_argument("outdir", type=Path, nargs="?", default=Path.cwd(),
                         help="session directory (default: current directory)")
     review.add_argument("-y", "--non-interactive", action="store_true",
@@ -118,6 +124,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_build_args(review)
     review.set_defaults(func=cmd_review)
     return p
+
+
+EPILOG = """\
+exit status:
+  0  finished (spec written; built and reviewed unless disabled)
+  1  failed (see the messages above)
+  2  usage error
+  3  stopped on purpose before writing a spec (a registry generator fits
+     better, Fedora already has the package, or you chose to quit)
+"""
 
 
 def _add_build_args(group) -> None:
@@ -128,6 +144,9 @@ def _add_build_args(group) -> None:
                        help=f"mock configuration (default: {DEFAULT_ROOT})")
     group.add_argument("--max-iterations", type=int, default=8,
                        help="maximum mock builds before giving up (default: 8)")
+    group.add_argument("--report", type=Path, metavar="FILE",
+                       help="write a JSON summary of the run (outcome, spec, packages, "
+                            "remaining rpmlint/fedora-review findings) to FILE")
     group.add_argument("--no-review", action="store_true",
                        help="skip rpmlint and fedora-review after a successful build")
     group.add_argument("--no-fedora-review", action="store_true",
@@ -135,16 +154,34 @@ def _add_build_args(group) -> None:
                             "minutes)")
 
 
+# The current run's summary (reset by main; written with --report).
+REPORT = Report()
+
+
+def _stdin_is_tty() -> bool:
+    return sys.stdin.isatty()
+
+
 def main(argv: list[str] | None = None) -> int:
+    global REPORT
     args = build_parser().parse_args(argv)
-    try:
-        return args.func(args)
-    except (AcquireError, PromptError, MockError) as e:
-        log(f"error: {e}")
-        return 1
-    except KeyboardInterrupt:
-        log("\ninterrupted")
-        return 130
+    REPORT = Report(command=args.command)
+    if not getattr(args, "non_interactive", False) and not _stdin_is_tty():
+        log("error: standard input is not a terminal, so src2spec can't ask questions; "
+            "pass -y/--non-interactive to accept detected values")
+        rc = EXIT_FAILED
+    else:
+        try:
+            rc = args.func(args)
+        except (AcquireError, PromptError, MockError) as e:
+            log(f"error: {e}")
+            rc = EXIT_FAILED
+        except KeyboardInterrupt:
+            log("\ninterrupted")
+            rc = 130
+    if getattr(args, "report", None):
+        REPORT.write(args.report, rc)
+    return rc
 
 
 # --------------------------------------------------------------------------
@@ -180,6 +217,7 @@ def cmd_new(args: argparse.Namespace) -> int:
         shutil.rmtree(outdir / STATE_DIR)
     if session is None:
         session = Session(outdir=outdir)
+    REPORT.outdir = str(outdir)
     facts = session.facts
     for key, value in (("name", args.name), ("version", args.pkg_version),
                        ("summary", args.summary), ("license", args.license),
@@ -241,7 +279,8 @@ def cmd_new(args: argparse.Namespace) -> int:
         session.save()
     if det is None:
         log("Stopped; no spec written.")
-        return 0
+        REPORT.stopped_reason = "Fedora already has this package or a review request"
+        return EXIT_STOPPED
     session.mark_done("confirm")
 
     # 4. Render
@@ -254,6 +293,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     spec_path.write_text(render(ctx))
     session.data["spec"] = spec_path.name
     session.mark_done("render")
+    REPORT.spec = str(spec_path)
 
     log(f"\nWrote {spec_path}")
     log(f"Sources are in {outdir}")
@@ -292,10 +332,13 @@ def _registry_handoff(session: Session, acq: Acquired, tree: Path, prompter: Pro
     installed = shutil.which(m.tool) is not None
     if not installed:
         log(f"  {m.tool} is not installed: sudo dnf install {m.tool_package}")
+    REPORT.handoff = {"registry": m.registry, "name": m.name, "tool": m.tool,
+                      "command": m.command, "registry_url": m.registry_url}
     if not prompter.interactive:
         log("Not writing a spec with src2spec; use the command above, or pass "
             "--no-registry-check to continue anyway.")
-        return 1
+        REPORT.stopped_reason = f"published on {m.registry}; use {m.tool}"
+        return EXIT_STOPPED
     options = ([("r", f"run {m.tool} now, in {session.outdir}")] if installed else []) + \
         [("c", "continue with src2spec anyway"), ("q", "quit")]
     choice = prompter.choose("What would you like to do?", options,
@@ -303,9 +346,11 @@ def _registry_handoff(session: Session, acq: Acquired, tree: Path, prompter: Pro
     if choice == "c":
         session.data["registry_choice"] = "continue"
         session.save()
+        REPORT.handoff = None
         return None
     if choice == "q":
-        return 0
+        REPORT.stopped_reason = f"published on {m.registry}; quit at the handoff prompt"
+        return EXIT_STOPPED
     session.outdir.mkdir(parents=True, exist_ok=True)
     log(f"Running: {cmd}")
     rc = subprocess.run(m.command, cwd=session.outdir).returncode
@@ -326,6 +371,7 @@ def _fedora_check(name: str, project_url: str | None, prompter: Prompter) -> boo
         return True
     for line in status.describe():
         log(f"  warning: {line}")
+    REPORT.fedora_status = status.describe()
     if not (status.packaged or status.reviews):
         return True          # only retired: worth knowing, not a reason to stop
     if not prompter.interactive:
@@ -383,6 +429,9 @@ def _load_session(outdir: Path) -> Session | None:
         log(f"error: {outdir} is not a src2spec session directory")
         return None
     session = Session.load(outdir)
+    REPORT.outdir = str(outdir)
+    if "spec" in session.data:
+        REPORT.spec = str(outdir / session.data["spec"])
     if "spec" not in session.data:
         log(f"error: no spec was written in {outdir} yet; finish `src2spec new` first "
             "(running it again resumes the session)")
@@ -425,6 +474,7 @@ def _next_resultdir(session: Session) -> Path:
 
 
 def _record(session: Session, result, nocheck: bool) -> None:
+    REPORT.record_build(result, nocheck)
     session.data.setdefault("builds", []).append({
         "resultdir": str(result.resultdir), "outcome": result.outcome.value,
         "nocheck": nocheck})
@@ -573,6 +623,13 @@ def run_review(session: Session, result, prompter: Prompter, args) -> bool:
             log(f"    {f}")
         if len(fs) > 5:
             log(f"    ... and {len(fs) - 5} more")
+    REPORT.rpmlint = {
+        "problems": lint.problems,
+        "fixed": [{"advice": a, "findings": [str(f) for f in fs]} for a, fs in report.fixed],
+        "remaining": [{"check": c, "advice": a, "findings": [str(f) for f in fs]}
+                      for c, a, fs in report.advice],
+        "ignored": len(report.ignored),
+    }
     if report.rebuild and spec.read_text() != before:
         if prompter.interactive:
             log("")
@@ -593,6 +650,9 @@ def run_review(session: Session, result, prompter: Prompter, args) -> bool:
     items, report_path = out
     failures = rv.review_failures(items)
     pending = sum(1 for i in items if i.result == "pending")
+    REPORT.fedora_review = {
+        "failed": [{"name": i.name, "text": i.text, "note": i.note} for i in failures],
+        "pending": pending, "report": str(report_path)}
     if failures:
         log(f"\nfedora-review: {len(failures)} failed check(s):")
         for item in failures:
