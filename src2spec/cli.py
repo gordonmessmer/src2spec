@@ -244,9 +244,16 @@ def cmd_new(args: argparse.Namespace) -> int:
     tree = Path(acq.tree)
     if acq.project_url:
         facts.propose("url", acq.project_url, "repository URL", C.HIGH)
-    if acq.version:
+    if acq.version and acq.kind == "git":
         src = "snapshot of default branch" if acq.commit else "release tag"
         facts.propose("version", acq.version, src, C.HIGH)
+    elif acq.version:
+        # Archive and directory names are a decent hint, below build-file metadata.
+        src = acq.version_source or "archive name"
+        if acq.version_conflict:
+            facts.propose("version", acq.version, f"{src} ({acq.version_conflict})", C.LOW)
+        else:
+            facts.propose("version", acq.version, src, C.MEDIUM)
     facts.propose("name", acq.name_hint, "source location", C.LOW)
     session.mark_done("acquire")
 
@@ -1032,13 +1039,15 @@ def _check_version_agreement(facts, detections, acq: Acquired) -> None:
     """Warn and lower confidence when tag and build files disagree on version."""
     if not acq.version or acq.commit:
         return
+    found = acq.upstream_version or acq.version
+    where = "the release tag" if acq.kind == "git" else (acq.version_source or "archive name")
     for det in detections:
         declared = det.metadata.get("version")
-        if declared and declared != (acq.upstream_version or acq.version):
+        if declared and declared not in (found, acq.version):
             f = facts.get("version")
             if f and f.confidence < C.USER:
                 f.confidence = C.LOW
-                f.source += f" ({det.name} declares {declared})"
+                f.source += f" ({det.name} declares {declared}, {where} says {found})"
 
 
 def _make_context(session: Session, acq: Acquired, det, tree: Path) -> SpecContext:
@@ -1132,6 +1141,8 @@ def _macroize_url(url: str, macros: dict[str, str]) -> str:
     t = url
     if macros.get("url") and t.startswith(macros["url"].rstrip("/") + "/"):
         t = "%{url}" + t[len(macros["url"].rstrip("/")):]
+    if macros.get("upstream_version"):
+        t = t.replace(macros["upstream_version"], "%{upstream_version}")
     t = t.replace(macros["version"], "%{version}")
     head, _, last = t.rpartition("/")
     if last.startswith(macros["name"]):

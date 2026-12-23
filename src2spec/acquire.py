@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import __version__
-from .versions import TagVersion, pick_release
+from .versions import TagVersion, normalize_version, pick_release
 
 ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2",
                     ".tar.zst", ".tar", ".zip")
@@ -43,6 +43,8 @@ class Acquired:
     commit: str | None = None
     snapshot_date: str | None = None
     name_hint: str | None = None
+    version_source: str | None = None    # where an archive's version came from
+    version_conflict: str | None = None  # archive name and top directory disagree
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -255,9 +257,12 @@ def acquire(arg: str, workdir: Path, *, tag: str | None = None,
             shutil.rmtree(dest)
         shutil.copytree(local, dest, symlinks=True,
                         ignore=shutil.ignore_patterns(".git"))
+        ident = _archive_identity(local.name, None)
+        ident["name_hint"] = ident["name_hint"] or local.name
+        if "version_source" in ident:
+            ident["version_source"] = "directory name"
         return Acquired(kind="local-dir", tree=str(dest), archive=None,
-                        project_url=None, source0=None, setup_dir=local.name,
-                        name_hint=local.name)
+                        project_url=None, source0=None, setup_dir=local.name, **ident)
 
     if local.is_file() and is_archive_name(local.name):
         log(f"Extracting local archive {local}")
@@ -268,7 +273,7 @@ def acquire(arg: str, workdir: Path, *, tag: str | None = None,
         return Acquired(kind="local-archive", tree=str(tree), archive=str(archive),
                         project_url=None, source0=local.name,
                         setup_dir=tree.name if tree != src_dir else None,
-                        name_hint=_name_from_archive(local.name))
+                        **_archive_identity(local.name, tree.name if tree != src_dir else None))
 
     if is_archive_name(arg) and "://" in arg:
         filename = source_filename(arg)
@@ -278,7 +283,7 @@ def acquire(arg: str, workdir: Path, *, tag: str | None = None,
         return Acquired(kind="archive-url", tree=str(tree), archive=str(archive),
                         project_url=None, source0=arg,
                         setup_dir=tree.name if tree != src_dir else None,
-                        name_hint=_name_from_archive(filename))
+                        **_archive_identity(filename, tree.name if tree != src_dir else None))
 
     if "://" in arg or arg.startswith("git@"):
         return _acquire_git(arg, workdir, download_dir, src_dir, tag=tag, log=log)
@@ -287,10 +292,42 @@ def acquire(arg: str, workdir: Path, *, tag: str | None = None,
                        "archive, or URL")
 
 
+_JUNK_SUFFIX_RE = re.compile(r"[-_.](src|source|sources|orig|dist|full)$", re.IGNORECASE)
+_NAME_VERSION_RE = re.compile(r"^(?:(?P<name>.*?)[-_])?[vV]?(?P<raw>\d[0-9A-Za-z.+_~-]*)$")
+_FEDORA_VERSION_RE = re.compile(r"^\d[0-9A-Za-z.+~^]*$")
+
+
+def split_name_version(stem: str) -> tuple[str | None, str | None]:
+    """'htop-3.4.1' -> ('htop', '3.4.1'); 'v1.2' -> (None, '1.2'); 'foo' -> ('foo', None)."""
+    stem = _JUNK_SUFFIX_RE.sub("", stem)
+    m = _NAME_VERSION_RE.match(stem)
+    if not m:
+        return stem or None, None
+    if not _FEDORA_VERSION_RE.match(normalize_version(m["raw"])):
+        return stem, None
+    return m["name"] or None, m["raw"]
+
+
 def _name_from_archive(filename: str) -> str:
     stem = strip_archive_suffix(filename)
-    m = re.match(r"^(.*?)[-_]v?\d", stem)
-    return m.group(1) if m else stem
+    return split_name_version(stem)[0] or stem
+
+
+def _archive_identity(filename: str, top: str | None) -> dict:
+    """Name hint and version fields for an archive or directory, from its file
+    name and (as a cross-check, or a fallback for 'v1.2.tar.gz') its top directory."""
+    fname, fver = split_name_version(strip_archive_suffix(filename))
+    dname, dver = split_name_version(top) if top else (None, None)
+    out: dict = {"name_hint": fname or dname or strip_archive_suffix(filename)}
+    raw = fver or dver
+    if raw is None:
+        return out
+    version = normalize_version(raw)
+    out |= {"version": version, "upstream_version": raw if raw != version else None,
+            "version_source": "archive name" if fver else "top directory of the archive"}
+    if fver and dver and normalize_version(dver) != version:
+        out["version_conflict"] = f"the archive name says {fver}, its top directory {dver}"
+    return out
 
 
 def _acquire_git(url: str, workdir: Path, download_dir: Path, src_dir: Path, *,

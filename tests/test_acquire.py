@@ -28,6 +28,35 @@ def test_canonical_url():
 def test_name_from_archive():
     assert _name_from_archive("libfoo-1.2.tar.xz") == "libfoo"
     assert _name_from_archive("foo_v2.0.zip") == "foo"
+    assert _name_from_archive("foo.tar.gz") == "foo"
+
+
+def test_split_name_version():
+    from src2spec.acquire import split_name_version
+    assert split_name_version("htop-3.4.1") == ("htop", "3.4.1")
+    assert split_name_version("foo_v2.0") == ("foo", "2.0")
+    assert split_name_version("gtk4-layer-shell-1.0.4") == ("gtk4-layer-shell", "1.0.4")
+    assert split_name_version("v1.2") == (None, "1.2")
+    assert split_name_version("libfoo-1.2.3-src") == ("libfoo", "1.2.3")
+    assert split_name_version("foo-1.0-rc1") == ("foo", "1.0-rc1")
+    assert split_name_version("foo") == ("foo", None)
+    assert split_name_version("foo-master") == ("foo-master", None)
+
+
+def test_archive_identity():
+    from src2spec.acquire import _archive_identity
+    assert _archive_identity("htop-3.4.1.tar.xz", "htop-3.4.1") == {
+        "name_hint": "htop", "version": "3.4.1", "upstream_version": None,
+        "version_source": "archive name"}
+    # GitHub tag archives: the name only appears in the top directory.
+    ident = _archive_identity("v1.2.tar.gz", "project-1.2")
+    assert ident["name_hint"] == "project" and ident["version"] == "1.2"
+    # Pre-releases keep the raw upstream string for %{upstream_version}.
+    ident = _archive_identity("foo-1.0-rc1.tar.gz", "foo-1.0-rc1")
+    assert ident["version"] == "1.0~rc1" and ident["upstream_version"] == "1.0-rc1"
+    ident = _archive_identity("foo-1.2.tar.gz", "foo-1.3")
+    assert ident["version_conflict"] == "the archive name says 1.2, its top directory 1.3"
+    assert "version" not in _archive_identity("foo.tar.gz", "foo")
 
 
 def _tar_with(path, members):
