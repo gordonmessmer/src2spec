@@ -138,8 +138,11 @@ class MockRunner:
                             "user to the 'mock' group)")
 
     def build(self, spec: Path, sources: Path, resultdir: Path, *,
-              nocheck: bool = False) -> BuildResult:
-        """Build an SRPM from spec+sources and rebuild it, in one mock call."""
+              nocheck: bool = False, keep_buildroot: bool = False) -> BuildResult:
+        """Build an SRPM from spec+sources and rebuild it, in one mock call.
+
+        keep_buildroot leaves the chroot and rpmbuild's buildroot in place, for
+        `empty_dirs` (mock cleans the chroot before the next build anyway)."""
         self.check_available()
         if resultdir.exists():
             shutil.rmtree(resultdir)
@@ -150,6 +153,8 @@ class MockRunner:
             cmd += ["--addrepo", repo]
         if nocheck:
             cmd.append("--nocheck")
+        if keep_buildroot:
+            cmd += ["--no-cleanup-after", "--rpmbuild-opts=--noclean"]
         self.log(f"Running mock ({self.root}{', no %check' if nocheck else ''}); "
                  f"logs in {resultdir}")
         with open(resultdir / "mock.out", "w") as out:
@@ -168,6 +173,31 @@ class MockRunner:
                            returncode=proc.returncode, unpackaged=unpackaged,
                            missing=missing, unresolved=unresolved, rpms=rpms,
                            srpm=srpms[0] if srpms else None)
+
+    def empty_dirs(self) -> list[str] | None:
+        return empty_dirs(self.root)
+
+
+# rpm >= 4.20 puts the buildroot in the build directory; older rpm (EPEL
+# chroots) in BUILDROOT/<nvr>.
+_EMPTY_DIRS_SH = ('for d in /builddir/build/BUILD/*/BUILDROOT /builddir/build/BUILDROOT/*; do '
+                  '[ -d "$d" ] && find "$d" -mindepth 1 -type d -empty -printf "/%P\\n"; '
+                  'done; true')
+
+
+def empty_dirs(root: str, run=None) -> list[str] | None:
+    """Empty directories in the buildroot of the last build kept with
+    keep_buildroot (rpm doesn't report them as unpackaged); None if the
+    chroot can't be queried."""
+    run = run or subprocess.run
+    try:
+        proc = run(["mock", "-r", root, "--quiet", "--shell", _EMPTY_DIRS_SH],
+                   capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return sorted({ln.strip() for ln in proc.stdout.splitlines() if ln.startswith("/")})
 
 
 _DOC_INSTALL_RES = [

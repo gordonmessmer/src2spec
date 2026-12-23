@@ -32,7 +32,7 @@ from .spec.edit import (add_buildrequires, add_meson_args, apply_harvest,
                         disable_debuginfo,
                         buildrequires, disable_tests, ignore_test_failures,
                         skip_tests,
-                        has_check, remove_buildrequires, remove_todo,
+                        has_check, listed_paths, remove_buildrequires, remove_todo,
                         spec_ships_binaries)
 from .spec.render import SpecContext, default_packager, render
 from .state import Confidence as C
@@ -607,36 +607,23 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
 
     for attempt in range(1, max_iterations + 1):
         result = runner.build(spec, session.sources_dir, _next_resultdir(session),
-                              nocheck=True)
+                              nocheck=True, keep_buildroot=True)
         _record(session, result, nocheck=True)
         if result.outcome is Outcome.SUCCESS:
             if _fix_doc_conflict(result, spec, prompter):
                 log("Rebuilding to collect the documentation.")
+                continue
+            if _harvest_round(session, spec, name, result, runner, resolver,
+                              prompter) == "applied":
+                log(f"Updated {spec.name}; rebuilding.")
                 continue
             log("Build succeeded.")
             remove_todo(spec)
             break
         if result.outcome is Outcome.UNPACKAGED:
             _fix_doc_conflict(result, spec, prompter)
-            owners = None
-            if resolver.check_available():
-                log("Checking which directories other packages own...")
-                owners = resolver.dir_owners(ancestor_dirs(result.unpackaged))
-            if owners is None:
-                log("  note: repository queries unavailable; owning only directories "
-                    "named after the package")
-            h = harvest(result.unpackaged, name, owners=owners)
-            if h.header_only and spec_ships_binaries(spec, session.data.get("files_sub")):
-                undo_header_only(h)
-            log(f"\n{len(result.unpackaged)} installed file(s) are not in %files. "
-                "Proposed changes:")
-            for line in _describe_harvest(h):
-                log(f"  {line}")
-            for note in h.notes:
-                log(f"  note: {note}")
-            before = spec.read_text()
-            apply_harvest(spec, h, name, files_sub=session.data.get("files_sub"))
-            if not prompter.review_change(spec, before, "Apply these changes to the spec?"):
+            if _harvest_round(session, spec, name, result, runner, resolver,
+                              prompter) != "applied":
                 log(f"Spec left unchanged; see {result.build_log}")
                 return 1, result
             log(f"Updated {spec.name}; rebuilding.")
@@ -913,6 +900,52 @@ def _fix_doc_conflict(result, spec: Path, prompter: Prompter) -> bool:
             "%doc would wipe; proposing to install the remaining docs in %install instead.")
         return prompter.review_change(spec, before, "Apply this change?")
     return False
+
+
+def _harvest_round(session: Session, spec: Path, name: str, result, runner, resolver,
+                   prompter: Prompter) -> str | None:
+    """Propose %files entries for unpackaged files and unpackaged empty
+    directories. Returns "applied", "rejected", or None when there's nothing
+    to add. Rejected empty directories aren't proposed again."""
+    files_sub = session.data.get("files_sub")
+    listed = listed_paths(spec)
+    ignored = session.data.setdefault("ignored_empty_dirs", [])
+    empties = [d for d in (runner.empty_dirs() or [])
+               if d not in ignored and not listed.covers(d)]
+    if not result.unpackaged and not empties:
+        return None
+    owners = None
+    if resolver.check_available():
+        log("Checking which directories other packages own...")
+        owners = resolver.dir_owners(ancestor_dirs(result.unpackaged, empties))
+    if owners is None:
+        log("  note: repository queries unavailable; owning only directories "
+            "named after the package")
+    h = harvest(result.unpackaged, name, owners=owners, listed=listed, empty_dirs=empties)
+    if not result.unpackaged and not (h.main or h.devel):
+        return None         # the empty directories belong to other packages
+    if h.header_only and spec_ships_binaries(spec, files_sub):
+        undo_header_only(h)
+    if result.unpackaged:
+        log(f"\n{len(result.unpackaged)} installed file(s) are not in %files.")
+    if empties:
+        log(f"\nThe build creates {len(empties)} empty director"
+            f"{'y' if len(empties) == 1 else 'ies'} that rpm doesn't report: "
+            + ", ".join(empties[:5]) + (", ..." if len(empties) > 5 else ""))
+    log("Proposed changes:")
+    for line in _describe_harvest(h):
+        log(f"  {line}")
+    for note in h.notes:
+        log(f"  note: {note}")
+    before = spec.read_text()
+    apply_harvest(spec, h, name, files_sub=files_sub)
+    if prompter.review_change(spec, before, "Apply these changes to the spec?"):
+        return "applied"
+    if not result.unpackaged:
+        ignored.extend(empties)
+        session.save()
+        log("Leaving the empty directories out of the package.")
+    return "rejected"
 
 
 def _describe_harvest(h) -> list[str]:

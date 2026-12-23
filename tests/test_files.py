@@ -204,3 +204,23 @@ def test_upstream_license_dir_removed():
     h = harvest(["/usr/bin/qview", "/usr/share/licenses/qview/LICENSE"], "qView")
     assert h.main == ["%{_bindir}/qview"]
     assert h.install_extra == ["rm -r %{buildroot}%{_defaultlicensedir}/qview"]
+
+
+def test_keep_buildroot_and_empty_dirs(tmp_path, monkeypatch):
+    from src2spec.mock import MockRunner, empty_dirs
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"returncode": 1})()
+    monkeypatch.setattr("src2spec.mock.subprocess.run", run)
+    monkeypatch.setattr("src2spec.mock.shutil.which", lambda _: "/usr/bin/mock")
+    MockRunner(log=lambda m: None).build(tmp_path / "x.spec", tmp_path, tmp_path / "out",
+                                         keep_buildroot=True)
+    assert calls[0][-2:] == ["--no-cleanup-after", "--rpmbuild-opts=--noclean"]
+
+    out = "/var/lib/foo\n/etc/foo.d\nINFO: noise\n/var/lib/foo\n"
+    ok = lambda cmd, **kw: type("P", (), {"returncode": 0, "stdout": out})()
+    assert empty_dirs("fedora-rawhide-x86_64", run=ok) == ["/etc/foo.d", "/var/lib/foo"]
+    fail = lambda cmd, **kw: type("P", (), {"returncode": 1, "stdout": ""})()
+    assert empty_dirs("fedora-rawhide-x86_64", run=fail) is None

@@ -265,3 +265,43 @@ def test_later_round_of_headers_keeps_library_layout(tmp_path):
     assert "%files devel\n%{_libdir}/libhello.so\n%{_includedir}/%{name}.h\n" in text
     undo_header_only(h)                      # ... and so does the CLI, before showing it
     assert not h.header_only and h.devel == ["%{_includedir}/%{name}.h"]
+
+
+def test_listed_paths(tmp_path):
+    from src2spec.spec.edit import listed_paths
+    spec = tmp_path / "hello.spec"
+    spec.write_text(SPEC.split("%description")[0] + """\
+%description
+Says hello.
+
+%files
+%license COPYING
+%doc README
+%{_bindir}/%{name}
+%{_libdir}/lib%{name}.so.1{,.*}
+%dir %{_datadir}/%{name}
+%config(noreplace) %{_sysconfdir}/%{name}.conf
+%attr(0750,root,root) %{_sharedstatedir}/%{name}/
+%exclude %{_datadir}/%{name}/junk
+%if 0
+%{_datadir}/%{name}/maybe
+%endif
+
+%package devel
+Summary: x
+%description devel
+x
+
+%files devel
+%{_includedir}/%{name}/
+""")
+    listed = listed_paths(spec)
+    assert listed.entries == [
+        "/usr/bin/hello", "/usr/lib64/libhello.so.1", "/usr/lib64/libhello.so.1.*",
+        "/usr/share/hello", "/etc/hello.conf", "/var/lib/hello",
+        "/usr/share/hello/maybe", "/usr/include/hello"]
+    assert listed.dirs_only == {"/usr/share/hello"}
+    assert listed.covers("/var/lib/hello/cache") and listed.covers("/usr/include/hello/x")
+    assert not listed.covers("/usr/share/hello/other")
+    spec.write_text(spec.read_text().replace("%package devel", ""))
+    assert listed_paths(spec).entries == []      # rpm can't parse it: nothing known

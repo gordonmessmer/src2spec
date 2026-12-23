@@ -86,9 +86,10 @@ Specs use rpmautospec (`%autorelease`, `%autochangelog`) unless you pass
 The first build runs with `--nocheck`, so a broken test suite doesn't hide
 packaging problems. src2spec reads the logs, adds missing BuildRequires,
 moves unpackaged files into `%files` (splitting out `-devel` where it
-applies, and owning the directories no other package owns), then builds
-again with `%check` enabled. If the tests need the network, it offers to
-disable them with a `%bcond` and an explanatory comment.
+applies, and owning the directories no other package owns, including empty
+ones that rpm doesn't report), then builds again with `%check` enabled. If
+the tests need the network, it offers to disable them with a `%bcond` and an
+explanatory comment.
 
 Each spec change is shown as a diff. You can accept it, reject it, or edit
 the resulting spec in `$EDITOR`. Proposed lists work the same way: you can

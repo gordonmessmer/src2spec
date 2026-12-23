@@ -1,6 +1,6 @@
 """Directory ownership from repository owners (SOPE's layout, Rawhide's owners)."""
 
-from src2spec.files import ancestor_dirs, harvest
+from src2spec.files import Listed, ancestor_dirs, harvest
 from src2spec.resolve import Resolver
 
 SOPE = [
@@ -109,3 +109,71 @@ def test_dir_owners_query():
     assert "--setopt=optional_metadata_types=filelists" in calls[0]
     assert calls[0][-1] == ",".join(dirs)
     assert Resolver(available=False).dir_owners(dirs) is None
+
+
+def _owners(paths, owned=("/usr", "/usr/bin", "/usr/share", "/usr/lib64", "/var", "/var/lib", "/etc"),
+            dirs=()):
+    return {d: ({"filesystem"} if d in owned else set()) for d in ancestor_dirs(paths, dirs)}
+
+
+def test_later_round_does_not_own_a_listed_directory_wholesale():
+    """Round 1 listed files in /usr/share/foo; round 2's new file there must
+    not add `%{_datadir}/foo/` (rpm: File listed twice)."""
+    listed = Listed(entries=["/usr/share/foo/a", "/usr/share/foo/sub/b"])
+    paths = ["/usr/share/foo/c", "/usr/share/foo/new/d"]
+    h = harvest(paths, "bar", owners=_owners(paths), listed=listed)
+    assert h.main == ["%dir %{_datadir}/foo", "%{_datadir}/foo/c", "%{_datadir}/foo/new/"]
+    # %dir already there: not added again.
+    listed.entries.append("/usr/share/foo")
+    listed.dirs_only.add("/usr/share/foo")
+    h = harvest(paths, "bar", owners=_owners(paths), listed=listed)
+    assert h.main == ["%{_datadir}/foo/c", "%{_datadir}/foo/new/"]
+
+
+def test_later_round_without_owners_respects_listed_entries():
+    listed = Listed(entries=["/usr/share/foo/a"])
+    h = harvest(["/usr/share/foo/b"], "foo", listed=listed)
+    assert h.main == ["%dir %{_datadir}/%{name}", "%{_datadir}/%{name}/b"]
+
+
+def test_heuristic_split_directory_is_not_owned_twice():
+    # Before: `%{_libdir}/foo/` in both the base package and -devel.
+    h = harvest(["/usr/lib64/foo/plugin.so", "/usr/lib64/foo/pkgconfig/foo.pc"], "foo")
+    assert "%dir %{_libdir}/%{name}" in h.main
+    assert not any(e.endswith("/%{name}/") for e in h.main + h.devel)
+
+
+def test_listed_covers():
+    listed = Listed(entries=["/usr/share/foo", "/usr/lib64/libfoo.so.*", "/etc/foo"],
+                    dirs_only={"/etc/foo"})
+    assert listed.covers("/usr/share/foo/empty")
+    assert listed.covers("/usr/lib64/libfoo.so.1")
+    assert listed.covers("/etc/foo") and not listed.covers("/etc/foo/empty")
+    assert listed.inside("/usr/share") and not listed.inside("/usr/share/fo")
+
+
+def test_empty_directories():
+    paths = ["/usr/bin/foo"]
+    empties = ["/var/lib/foo/cache", "/etc/foo.d", "/usr/share/other"]
+    owners = _owners(paths, dirs=empties)
+    owners["/usr/share/other"] = {"other"}          # someone else's: left alone
+    h = harvest(paths, "foo", owners=owners, empty_dirs=empties)
+    assert h.main == ["%{_bindir}/%{name}", "%dir %{_sysconfdir}/%{name}.d",
+                      "%{_sharedstatedir}/%{name}/"]
+    assert h.requires == {}
+    # Already packaged: nothing to add.
+    h = harvest([], "foo", owners=owners, empty_dirs=empties,
+                listed=Listed(entries=["/var/lib/foo", "/etc/foo.d"]))
+    assert h.main == []
+
+
+def test_empty_directory_inside_a_tree_with_files():
+    paths = ["/usr/share/foo/a"]
+    empties = ["/usr/share/foo/plugins"]
+    h = harvest(paths, "foo", owners=_owners(paths, dirs=empties), empty_dirs=empties)
+    assert h.main == ["%{_datadir}/%{name}/"]
+    # Recursing (the top is already listed): the empty directory gets its own entry.
+    h = harvest(paths, "foo", owners=_owners(paths, dirs=empties), empty_dirs=empties,
+                listed=Listed(entries=["/usr/share/foo/old"]))
+    assert h.main == ["%dir %{_datadir}/%{name}", "%{_datadir}/%{name}/a",
+                      "%{_datadir}/%{name}/plugins/"]

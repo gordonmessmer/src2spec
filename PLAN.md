@@ -251,13 +251,21 @@ The package's own name doesn't count as "another owner" (repackaging
 something already in Fedora). Without repository access, the old name-based
 heuristic applies.
 
-- [ ] Empty directories created by `make install` (e.g. `/var/lib/foo`):
-      rpm doesn't report them and mock removes the buildroot after a
-      successful build; listing them needs `--no-cleanup-after` and
-      `rpmbuild --noclean`, or a `find -type d -empty` step in %install.
-- [ ] A second harvest round can add `dir/` next to file entries from an
-      earlier round in the same directory (rpm warns "File listed twice");
-      merge them.
+- [x] Empty directories created by `make install` (e.g. `/var/lib/foo`):
+      rpm doesn't report them, so the `--nocheck` builds run with
+      `--no-cleanup-after --rpmbuild-opts=--noclean` and a `mock --shell`
+      `find -type d -empty` lists them afterwards (~1 s). The ones nothing
+      packages and no other package owns go through the same harvest, also
+      after an otherwise successful build; rejected ones are remembered in the
+      session and not proposed again.
+- [x] A later harvest round could add `dir/` next to file entries from an
+      earlier round in the same directory (rpm warns "File listed twice").
+      The harvest now reads what the spec already lists (macros expanded,
+      globs and braces kept) and owns a directory wholesale only when nothing
+      inside it is listed yet; otherwise `%dir` and the same decision one
+      level down. The name-based heuristic (no repository access) goes
+      through the same logic, which also stops it from listing `dir/` in both
+      the base package and -devel.
 
 ## License detection that reduces review loops
 

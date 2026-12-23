@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 from collections import defaultdict
@@ -92,10 +93,33 @@ class Harvest:
 Owners = dict[str, set[str]]     # directory -> owning packages (empty: no owner)
 
 
-def ancestor_dirs(paths: list[str]) -> list[str]:
-    """Every parent directory of the paths, below /, sorted."""
-    out: set[str] = set()
-    for p in paths:
+@dataclass
+class Listed:
+    """What the spec's %files sections already package, as expanded paths
+    (globs kept). `dirs_only` entries are `%dir` lines: they cover the
+    directory itself, not what's in it."""
+    entries: list[str] = field(default_factory=list)
+    dirs_only: set[str] = field(default_factory=set)
+
+    def covers(self, path: str) -> bool:
+        """Whether rpm already packages `path` (directly or as part of a tree)."""
+        if any(fnmatch.fnmatchcase(path, e) for e in self.entries):
+            return True
+        return any(fnmatch.fnmatchcase(str(parent), e)
+                   for parent in PurePosixPath(path).parents
+                   for e in self.entries if e not in self.dirs_only)
+
+    def inside(self, d: str) -> bool:
+        """Whether some entry is d itself or lies below it: then d can't be
+        owned wholesale (`d/`) without listing those files twice."""
+        return any(e == d or e.startswith(d + "/") for e in self.entries)
+
+
+def ancestor_dirs(paths: list[str], dirs: list[str] = ()) -> list[str]:
+    """Every parent directory of the paths (and the `dirs` themselves),
+    below /, sorted."""
+    out: set[str] = set(dirs)
+    for p in [*paths, *dirs]:
         for parent in PurePosixPath(p).parents:
             if str(parent) != "/":
                 out.add(str(parent))
@@ -107,10 +131,14 @@ def _foreign(owners: set[str], name: str) -> set[str]:
     return {o for o in owners if o != name and not o.startswith(name + "-")}
 
 
-def _top_unowned(path: str, owners: Owners, name: str) -> str | None:
-    """The shallowest ancestor directory that nothing (else) owns, if any.
-    Directories missing from `owners` count as owned, to stay on the safe side."""
-    for parent in reversed(PurePosixPath(path).parents):
+def _top_unowned(path: str, owners: Owners, name: str, is_dir: bool = False) -> str | None:
+    """The shallowest ancestor directory (or the path itself, for a directory)
+    that nothing (else) owns, if any. Directories missing from `owners` count
+    as owned, to stay on the safe side."""
+    candidates = [*reversed(PurePosixPath(path).parents)]
+    if is_dir:
+        candidates.append(PurePosixPath(path))
+    for parent in candidates:
         d = str(parent)
         if d != "/" and d in owners and not _foreign(owners[d], name):
             return d
@@ -222,16 +250,30 @@ def _sort_key(entry: str) -> tuple:
     return (best if best is not None else len(_FILES_ORDER), bare)
 
 
-def harvest(paths: list[str], name: str, owners: Owners | None = None) -> Harvest:
+def harvest(paths: list[str], name: str, owners: Owners | None = None,
+            listed: Listed | None = None, empty_dirs: list[str] = ()) -> Harvest:
     """%files entries for installed-but-unpackaged paths.
 
     With `owners` (directory -> owning packages, from the repositories), the
     package owns exactly the directories nothing else owns, and Requires the
     owners of the others. Without it, a name-based heuristic decides which
     directories to own (COLLAPSIBLE_PARENTS).
+
+    `listed` is what the spec already packages: a directory with entries in it
+    is not owned wholesale again. `empty_dirs` are empty directories in the
+    buildroot, which rpm doesn't report as unpackaged; the ones nothing
+    packages or owns yet are listed too.
     """
     h = Harvest()
     remaining: list[str] = []
+    listed = listed or Listed()
+    empties = set()
+    for d in empty_dirs:
+        if listed.covers(d):
+            continue
+        if owners is not None and (d not in owners or _foreign(owners[d], name)):
+            continue        # another package's directory (or unknown): not ours to list
+        empties.add(d)
 
     for path in paths:
         # Debug files are reported as unpackaged until their binary is listed;
@@ -293,28 +335,25 @@ def harvest(paths: list[str], name: str, owners: Owners | None = None) -> Harves
         return devel_entries if _is_devel(path, solib_stems) else main_entries
 
     grouped: dict[str, list[str]] = defaultdict(list)
+    for path in [*remaining, *sorted(empties)]:
+        if owners is not None:
+            top = _top_unowned(path, owners, name, is_dir=path in empties)
+        else:
+            top = _owning_dir(path, name) or (path if path in empties else None)
+        if top:
+            grouped[top].append(path)
+    tree = _Tree(name, target_of, main_entries, listed, empties)
+    for top, files in grouped.items():
+        tree.own(top, files)
     if owners is not None:
-        for path in remaining:
-            if (top := _top_unowned(path, owners, name)):
-                grouped[top].append(path)
-        for top, files in grouped.items():
-            _own_tree(top, files, name, target_of, main_entries)
-        _directory_requires(remaining, owners, name, target_of, main_entries, h)
+        _directory_requires(remaining + sorted(empties), owners, name, target_of,
+                            main_entries, h)
     in_owned_tree = {p for files in grouped.values() for p in files}
 
     for path in remaining:
         if path in in_owned_tree:
             continue
         target = target_of(path)
-
-        if owners is None and (owned := _owning_dir(path, name)):
-            if owned.startswith("/etc/"):
-                target[f"%dir {macroize(owned, name)}"] = None
-                target[f"%config(noreplace) {macroize(owned, name)}/*"] = None
-            else:
-                target[macroize(owned, name) + "/"] = None
-            continue
-
         base = PurePosixPath(path).name
         if path.startswith(("/usr/share/man/", "/usr/share/info/")):
             target[macroize(_COMPRESS_RE.sub("", path), name) + "*"] = None
@@ -342,30 +381,46 @@ def harvest(paths: list[str], name: str, owners: Owners | None = None) -> Harves
     return h
 
 
-def _own_tree(top: str, files: list[str], name: str, target_of, main_entries) -> None:
-    """Own an unowned directory: wholesale (`dir/`) when all its files go to one
-    package, else `%dir` in the base package and the same decision one level down."""
-    targets = {id(target_of(f)): target_of(f) for f in files}
-    mtop = macroize(top, name)
-    if len(targets) == 1:
-        target = next(iter(targets.values()))
-        if top.startswith("/etc/"):
+@dataclass
+class _Tree:
+    """Owning unowned directories; see `own`."""
+    name: str
+    target_of: object
+    main_entries: dict
+    listed: Listed
+    empties: set
+
+    def own(self, top: str, files: list[str]) -> None:
+        """Own an unowned directory and the files in it: wholesale (`dir/`) when
+        they all go to one package and the spec lists nothing in it yet, else
+        `%dir` and the same decision one level down."""
+        targets = {id(self.target_of(f)): self.target_of(f) for f in files}
+        mtop = macroize(top, self.name)
+        if len(targets) == 1 and not self.listed.inside(top):
+            target = next(iter(targets.values()))
+            if top.startswith("/etc/"):
+                target[f"%dir {mtop}"] = None
+                if any(f not in self.empties for f in files):
+                    target[f"%config(noreplace) {mtop}/*"] = None
+            else:
+                target[mtop + "/"] = None
+            return
+        if top not in self.listed.dirs_only:
+            target = next(iter(targets.values())) if len(targets) == 1 else self.main_entries
             target[f"%dir {mtop}"] = None
-            target[f"%config(noreplace) {mtop}/*"] = None
-        else:
-            target[mtop + "/"] = None
-        return
-    main_entries[f"%dir {mtop}"] = None
-    children: dict[str, list[str]] = defaultdict(list)
-    for f in files:
-        rel = PurePosixPath(f).relative_to(top)
-        if len(rel.parts) == 1:
-            entry = macroize(f, name)
-            target_of(f)[f"%config(noreplace) {entry}" if f.startswith("/etc/") else entry] = None
-        else:
-            children[f"{top}/{rel.parts[0]}"].append(f)
-    for child, sub in children.items():
-        _own_tree(child, sub, name, target_of, main_entries)
+        children: dict[str, list[str]] = defaultdict(list)
+        for f in files:
+            if f == top:
+                continue        # the empty directory itself: the %dir above
+            rel = PurePosixPath(f).relative_to(top)
+            if len(rel.parts) == 1 and f not in self.empties:
+                entry = macroize(f, self.name)
+                self.target_of(f)[f"%config(noreplace) {entry}" if f.startswith("/etc/")
+                                  else entry] = None
+            else:
+                children[f"{top}/{rel.parts[0]}"].append(f)
+        for child, sub in children.items():
+            self.own(child, sub)
 
 
 def _directory_requires(paths: list[str], owners: Owners, name: str, target_of,

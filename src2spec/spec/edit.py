@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from specfile import Specfile
 from specfile.options import Options, Token, TokenType
 from specfile.sections import Section
 
-from ..files import Harvest
+from ..files import Harvest, Listed
 
 TODO_MARK = "harvested from the mock build"
 
@@ -216,6 +217,60 @@ def _ships_binaries(secs, files_sub: str | None) -> bool:
         return False
     return any(ln.strip() and not ln.lstrip().startswith(("%license", "%doc", "#"))
                for ln in _body(secs[idx]))
+
+
+_DIRECTIVE_RE = re.compile(r"^%(\w+)(\([^)]*\))?\s*")
+_BRACE_RE = re.compile(r"\{([^{}]*,[^{}]*)\}")
+
+
+def _braces(pattern: str) -> list[str]:
+    """Expand rpm glob braces: lib{,.*} -> lib, lib.*"""
+    m = _BRACE_RE.search(pattern)
+    if not m:
+        return [pattern]
+    return [x for alt in m[1].split(",")
+            for x in _braces(pattern[:m.start()] + alt + pattern[m.end():])]
+
+
+def listed_paths(spec_path: Path) -> Listed:
+    """The paths the spec's %files sections package, with macros expanded.
+
+    Both branches of conditionals count, and %exclude lines don't; entries
+    that aren't absolute paths (%doc README) are skipped. A spec rpm can't
+    parse yields nothing (the build reports the error)."""
+    try:
+        return _listed_paths(Specfile(str(spec_path), autosave=False))
+    except Exception:       # specfile raises RPMException and others
+        return Listed()
+
+
+def _listed_paths(spec: Specfile) -> Listed:
+    listed = Listed()
+    dir_lines: set[str] = set()
+    whole: set[str] = set()
+    with spec.sections() as secs:
+        for sec in secs:
+            if _parse_id(sec)[0] != "files":
+                continue
+            for line in sec:
+                line = line.strip()
+                directives = []
+                while (m := _DIRECTIVE_RE.match(line)) and not line.startswith("%{"):
+                    directives.append(m[1])
+                    line = line[m.end():]
+                if not line or line.startswith("#") or "exclude" in directives \
+                        or {"if", "ifarch", "ifnarch", "else", "elif", "endif",
+                            "defattr"} & set(directives):
+                    continue
+                for word in spec.expand(line).split():
+                    if not word.startswith("/"):
+                        continue
+                    for path in _braces(word):
+                        path = path.rstrip("/") or "/"
+                        listed.entries.append(path)
+                        (dir_lines if "dir" in directives else whole).add(path)
+    listed.dirs_only = dir_lines - whole
+    return listed
 
 
 def spec_ships_binaries(spec_path: Path, files_sub: str | None = None) -> bool:
