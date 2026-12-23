@@ -161,10 +161,6 @@ def test_empty_directories():
     assert h.main == ["%{_bindir}/%{name}", "%dir %{_sysconfdir}/%{name}.d",
                       "%{_sharedstatedir}/%{name}/"]
     assert h.requires == {}
-    # Already packaged: nothing to add.
-    h = harvest([], "foo", owners=owners, empty_dirs=empties,
-                listed=Listed(entries=["/var/lib/foo", "/etc/foo.d"]))
-    assert h.main == []
 
 
 def test_empty_directory_inside_a_tree_with_files():

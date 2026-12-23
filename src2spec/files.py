@@ -261,19 +261,15 @@ def harvest(paths: list[str], name: str, owners: Owners | None = None,
 
     `listed` is what the spec already packages: a directory with entries in it
     is not owned wholesale again. `empty_dirs` are empty directories in the
-    buildroot, which rpm doesn't report as unpackaged; the ones nothing
-    packages or owns yet are listed too.
+    buildroot that the spec doesn't package yet (rpm doesn't report them as
+    unpackaged); the ones no other package owns are listed too.
     """
     h = Harvest()
     remaining: list[str] = []
     listed = listed or Listed()
-    empties = set()
-    for d in empty_dirs:
-        if listed.covers(d):
-            continue
-        if owners is not None and (d not in owners or _foreign(owners[d], name)):
-            continue        # another package's directory (or unknown): not ours to list
-        empties.add(d)
+    # Another package's directory (or one the lookup didn't cover): not ours.
+    empties = {d for d in empty_dirs
+               if owners is None or (d in owners and not _foreign(owners[d], name))}
 
     for path in paths:
         # Debug files are reported as unpackaged until their binary is listed;
