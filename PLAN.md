@@ -192,39 +192,37 @@ Spec changes (`Prompter.review_change`: diff, then accept / edit the result in
 
 Fedora shouldn't be treated as the only source of RPMs: developers build
 stacks in Copr, including stacks meant for later review, and dependencies may
-come from a Copr project or from earlier local builds. Today dependency
-lookups always query Rawhide (`Resolver`, `--repo=rawhide`) even when
-`--mock-root` points at a config with extra repositories. As a result:
-BuildRequires that Rawhide lacks are removed (and Meson features disabled)
-before the first build without asking; dependencies found in build logs are
-reported as unavailable rather than suggested; and `--no-resolve` is the only
-workaround, at the cost of library/header -> package mapping.
+come from a Copr project or from earlier local builds. Previously, dependency
+lookups always queried Rawhide only: BuildRequires that Rawhide lacks were
+removed (and Meson features disabled) without asking, and dependencies found
+in build logs were reported as unavailable.
 
-- [ ] Resolve against the build environment: run lookups through
-      `mock -r <root> --pm-cmd repoquery ...` so they see exactly the
-      repositories the build uses (Copr repos in the config included). Check
-      speed (chroot setup on first use) and output format; cache results per
-      root. Keep the direct `dnf repoquery` path as a fast default for the
-      stock Rawhide root if the mock path is much slower.
-- [ ] `--addrepo URL` (repeatable), passed to mock's `-a/--addrepo` and to
-      the resolver; consider a `--copr owner/project` shorthand that derives
-      the repository URL for the chroot.
-- [ ] A dependency found in no configured repository: ask instead of removing
-      it — keep it (it will be built next in the stack), disable the feature
-      (Meson today; Autotools/CMake per the backlog item), or remove it. `-y`
-      keeps today's behavior only for the stock Rawhide root.
-- [ ] Log-derived dependencies follow the same rule: resolved against the
-      configured repositories, and offered as "keep anyway" when unresolved.
-- [ ] Local stacks: build A, then B against A's RPMs. Start with `--addrepo`
-      pointing at an earlier session's result directory (a local repo made
-      with createrepo_c); later consider mock's `--chain`/`--localrepo` for
-      building several sessions in order.
-- [ ] Directory owners (`Resolver.dir_owners`) come from the same
-      repositories, so a Copr stack's `*-filesystem` package is recognised
-      instead of its directories being owned again.
-- [ ] Reword reports so "not in Rawhide" isn't presented as "can't be
-      packaged"; the already-packaged / retired checks stay Fedora-specific
-      and advisory.
+- [x] `--addrepo URL|DIR` (repeatable) and `--copr OWNER/PROJECT` (derives
+      the results URL for the mock root's chroot), saved in the session.
+      The same list goes to the dependency and directory-owner lookups (dnf
+      `--repofrompath`), to mock (`--addrepo`) and to fedora-review
+      (`--mock-options`, repeating its defaults).
+- [x] Local stacks: `--addrepo` pointing at an earlier src2spec session uses
+      its last successful build, indexed with `createrepo_c` in src2spec's
+      own state directory, and re-indexed on every run so a rebuilt package
+      below in the stack is picked up. Verified with libFoo (CMake) and Bar
+      (Autotools, `AC_CHECK_LIB(Foo)`): Bar gets `BuildRequires:
+      libFoo-devel`, builds, and passes fedora-review.
+- [x] A BuildRequire found in no configured repository: keep or remove it
+      (accept / edit / reject). `-y` removes it for plain Rawhide, as before,
+      and keeps it when extra repositories are configured.
+- [x] Directory owners come from the same repositories, so a stack's own
+      `*-filesystem` package is recognised.
+- [x] Messages say "not in Rawhide and N extra repositories" and suggest
+      building the dependency first and passing it with `--addrepo`; the
+      already-packaged / retired checks stay Fedora-specific and advisory.
+- [ ] Resolve through `mock -r <root> --pm-cmd repoquery ...` so repositories
+      defined in a custom `--mock-root` config are seen too (today they need
+      `--addrepo` as well).
+- [ ] Log-derived dependencies that no repository provides: offer "keep
+      anyway" with a capability BuildRequire (`pkgconfig(foo)`,
+      `cmake(Foo)`) when the log names one.
+- [ ] Several sessions in order (mock `--chain`) as one command.
 
 ## Directory ownership
 

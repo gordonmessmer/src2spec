@@ -86,6 +86,7 @@ class Harvest:
     devel_noarch: bool = False
     # Packages owning directories the files go into: {"main"|"devel": [names]}.
     requires: dict[str, list[str]] = field(default_factory=dict)
+    moved_docs: list[str] = field(default_factory=list)   # main -> devel (header-only)
 
 
 Owners = dict[str, set[str]]     # directory -> owning packages (empty: no owner)
@@ -410,6 +411,7 @@ def _classify_header_only(h: Harvest) -> None:
     if any(".so" in e for e in h.devel):
         return
     h.header_only = True
+    h.moved_docs = docs
     h.devel = sorted(h.devel + docs, key=_sort_key)
     h.main = []
     if h.requires:
@@ -422,6 +424,20 @@ def _classify_header_only(h: Harvest) -> None:
         h.notes.append("-devel installs files in %{_libdir} (pkg-config/CMake files), so "
                        "it can't be noarch; if upstream allows it, install them under "
                        "%{_datadir} instead")
+
+
+def undo_header_only(h: Harvest) -> None:
+    """A later harvest round can look header-only (only new headers) for a
+    package whose spec already ships a library; keep the normal layout."""
+    if not h.header_only:
+        return
+    h.header_only = h.devel_noarch = False
+    h.main = sorted(h.moved_docs, key=_sort_key)
+    h.devel = [e for e in h.devel if e not in h.moved_docs]
+    h.moved_docs = []
+    h.notes = [n for n in h.notes if not n.startswith(("header-only library", "-devel installs"))]
+    if "devel" in h.requires:
+        h.requires = {"main": h.requires["devel"]}
 
 
 _MAN_ENTRY_RE = re.compile(r"^%\{_mandir\}/man(\w+)/(.+)\.\1\*$")

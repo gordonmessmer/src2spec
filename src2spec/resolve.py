@@ -24,10 +24,20 @@ class Resolver:
     run: Callable = subprocess.run
     cache: dict[str, list[str]] = field(default_factory=dict)
     available: bool | None = None
+    extra_repos: list = field(default_factory=list)   # repos.ExtraRepo
+
+    def _repo_args(self) -> list[str]:
+        args = [f"--repo={self.repo}", f"--releasever={self.releasever}"]
+        for r in self.extra_repos:
+            args += [f"--repofrompath={r.id},{r.url}", f"--repo={r.id}"]
+        return args
+
+    def describe(self) -> str:
+        from .repos import describe
+        return describe(self.extra_repos)
 
     def _query(self, cap: str) -> list[str] | None:
-        cmd = ["dnf", "-q", "repoquery", f"--repo={self.repo}",
-               f"--releasever={self.releasever}", "--whatprovides", cap,
+        cmd = ["dnf", "-q", "repoquery", *self._repo_args(), "--whatprovides", cap,
                "--qf", "%{name}\n"]
         try:
             proc = self.run(cmd, capture_output=True, text=True, timeout=300)
@@ -70,8 +80,7 @@ class Resolver:
         owners: dict[str, set[str]] = {d: set() for d in dirs}
         for i in range(0, len(dirs), batch):
             chunk = dirs[i:i + batch]
-            cmd = ["dnf", "-q", "repoquery", f"--repo={self.repo}",
-                   f"--releasever={self.releasever}",
+            cmd = ["dnf", "-q", "repoquery", *self._repo_args(),
                    "--setopt=optional_metadata_types=filelists",
                    "--qf", "@@%{name}\n%{files}\n", "--file", ",".join(chunk)]
             try:
@@ -115,7 +124,7 @@ def resolve_want(want: Want, resolver: Resolver) -> tuple[str | None, str]:
             br, why = resolve_want(Want(kind, names, want.origin), resolver)
             if br or "toolchain" in why or "unavailable" in why:
                 return br, why
-        return None, f"nothing in {resolver.repo} provides {' or '.join(want.names)}"
+        return None, f"nothing in {resolver.describe()} provides {' or '.join(want.names)}"
     if not resolver.check_available():
         # Without a resolver, capabilities and programs can still be used as-is.
         if want.kind == "capability":
@@ -147,4 +156,4 @@ def resolve_want(want: Want, resolver: Resolver) -> tuple[str | None, str]:
                 return cap, f"{cap} exists"
             pkg = resolver.package_for_file(cap)
             return pkg, f"{name} -> {pkg}"
-    return None, f"nothing in {resolver.repo} provides {' or '.join(want.names)}"
+    return None, f"nothing in {resolver.describe()} provides {' or '.join(want.names)}"

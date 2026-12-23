@@ -86,9 +86,9 @@ Specs use rpmautospec (`%autorelease`, `%autochangelog`) unless you pass
 The first build runs with `--nocheck`, so a broken test suite doesn't hide
 packaging problems. src2spec reads the logs, adds missing BuildRequires,
 moves unpackaged files into `%files` (splitting out `-devel` where it
-applies), then builds again with `%check` enabled. If the tests need the
-network, it offers to disable them with a `%bcond` and an explanatory
-comment.
+applies, and owning the directories no other package owns), then builds
+again with `%check` enabled. If the tests need the network, it offers to
+disable them with a `%bcond` and an explanatory comment.
 
 Each spec change is shown as a diff. You can accept it, reject it, or edit
 the resulting spec in `$EDITOR`. Proposed lists work the same way: you can
@@ -113,13 +113,24 @@ fedora-review then runs on the prebuilt packages. src2spec reads its JSON
 results and lists the checks that failed. Pass `--no-fedora-review` to skip
 fedora-review (it takes a few minutes), or `--no-review` to skip both.
 
+### Dependencies outside Rawhide
+
+`--copr OWNER/PROJECT` and `--addrepo URL|DIR` add repositories for
+dependencies. src2spec uses them for its own lookups, for mock and for
+fedora-review, and saves them in the session. `--addrepo` can also point at
+an earlier src2spec session, which provides that session's latest
+successful build. That lets you build a stack one package at a time:
+
+    src2spec new URL --copr me/my-stack
+    src2spec new ./libbar --addrepo ../libfoo
+
 ## Safety
 
 - **Upstream code:** detection reads files without executing them. Upstream
   build scripts, `configure` and tests run only inside mock.
 - **The network:** network access is limited to downloading the source and
   read-only lookups:
-  - the Rawhide repositories, via `dnf repoquery`;
+  - the Rawhide repositories and any you add, via `dnf repoquery`;
   - registry APIs;
   - Fedora dist-git;
   - Bugzilla.

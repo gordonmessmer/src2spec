@@ -130,6 +130,7 @@ def classify(returncode: int, build_log: str,
 class MockRunner:
     root: str = DEFAULT_ROOT
     log: callable = print
+    addrepos: list = field(default_factory=list)    # mock --addrepo arguments
 
     def check_available(self) -> None:
         if shutil.which("mock") is None:
@@ -145,6 +146,8 @@ class MockRunner:
         resultdir.mkdir(parents=True)
         cmd = ["mock", "-r", self.root, "--resultdir", str(resultdir),
                "--spec", str(spec), "--sources", str(sources)]
+        for repo in self.addrepos:
+            cmd += ["--addrepo", repo]
         if nocheck:
             cmd.append("--nocheck")
         self.log(f"Running mock ({self.root}{', no %check' if nocheck else ''}); "

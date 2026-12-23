@@ -20,10 +20,11 @@ from .detect.license import detect_licenses
 from .detect.fedora import check_fedora
 from .detect.registry import find_registry_matches
 from .detect.buildsys import available_names, detect_build_systems
-from .files import ancestor_dirs, harvest
+from .files import ancestor_dirs, harvest, undo_header_only
 from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
 from .prompt import Prompter, PromptError
 from .report import EXIT_FAILED, EXIT_OK, EXIT_STOPPED, Report
+from .repos import ExtraRepo, RepoError, copr_url, resolve_repo, source_key
 from . import review as rv
 from .logparse import analyze, failed_tests, network_failure
 from .resolve import Resolver, resolve_want
@@ -31,7 +32,8 @@ from .spec.edit import (add_buildrequires, add_meson_args, apply_harvest,
                         disable_debuginfo,
                         buildrequires, disable_tests, ignore_test_failures,
                         skip_tests,
-                        has_check, remove_buildrequires, remove_todo)
+                        has_check, remove_buildrequires, remove_todo,
+                        spec_ships_binaries)
 from .spec.render import SpecContext, default_packager, render
 from .state import Confidence as C
 from .state import STATE_DIR, STATE_FILE, Session
@@ -151,13 +153,28 @@ exit status:
 """
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def _add_build_args(group) -> None:
     group.add_argument("--no-resolve", action="store_true",
-                       help="don't query the Rawhide repository to check or find "
-                            "BuildRequires")
+                       help="don't query the repositories to check or find "
+                            "BuildRequires and directory owners")
+    group.add_argument("--addrepo", action="append", default=[], metavar="URL|DIR",
+                       help="extra repository for dependencies, used by the lookups, "
+                            "mock and fedora-review (repeatable; kept in the session). "
+                            "A directory needs repodata/, or is an earlier src2spec "
+                            "session whose last successful build becomes a repository")
+    group.add_argument("--copr", action="append", default=[], metavar="OWNER/PROJECT",
+                       help="shorthand for --addrepo with a Copr project's repository "
+                            "for the mock root's chroot (repeatable)")
     group.add_argument("--mock-root", default=DEFAULT_ROOT,
                        help=f"mock configuration (default: {DEFAULT_ROOT})")
-    group.add_argument("--max-iterations", type=int, default=8,
+    group.add_argument("--max-iterations", type=_positive_int, default=8,
                        help="maximum mock builds before giving up (default: 8)")
     group.add_argument("--report", type=Path, metavar="FILE",
                        help="write a JSON summary of the run (outcome, spec, packages, "
@@ -171,6 +188,36 @@ def _add_build_args(group) -> None:
 
 # The current run's summary (reset by main; written with --report).
 REPORT = Report()
+
+
+def _session_repos(session: Session, args) -> list[ExtraRepo] | None:
+    """Repositories saved in the session plus any given now; None on error.
+
+    Earlier sessions used as repositories are re-indexed every time, so the
+    latest successful build of the package below in the stack is used."""
+    repos: list[ExtraRepo] = []
+    wanted = list(getattr(args, "addrepo", []) or [])
+    try:
+        for saved in (ExtraRepo(**d) for d in session.data.get("repos", [])):
+            repos.append(resolve_repo(saved.source, len(repos) + 1)
+                         if saved.session else saved)
+        wanted += [copr_url(c, args.mock_root) for c in getattr(args, "copr", []) or []]
+        for arg in wanted:
+            if any(source_key(arg) in (r.source, r.url) for r in repos):
+                continue
+            repo = resolve_repo(arg, len(repos) + 1)
+            repos.append(repo)
+            log(f"Using extra repository {repo.label}")
+    except RepoError as e:
+        log(f"error: {e}")
+        return None
+    session.data["repos"] = [r.to_json() for r in repos]
+    session.save()
+    return repos
+
+
+def _saved_repos(session: Session) -> list[ExtraRepo]:
+    return [ExtraRepo(**d) for d in session.data.get("repos", [])]
 
 
 def _stdin_is_tty() -> bool:
@@ -250,6 +297,9 @@ def cmd_new(args: argparse.Namespace) -> int:
     session.data["autospec"] = not args.no_autospec
     session.data["source"] = args.source
     session.save()
+    repos = _session_repos(session, args)
+    if repos is None:
+        return 1
 
     # 1. Acquire (reused when resuming)
     prev = session.data.get("acquired")
@@ -321,9 +371,9 @@ def cmd_new(args: argparse.Namespace) -> int:
     # 4. Render
     for note in det.notes:
         log(f"  note: {note}")
-    resolver = Resolver(available=False if args.no_resolve else None)
+    resolver = Resolver(available=False if args.no_resolve else None, extra_repos=repos)
     disabled_before = list(det.extra.get("meson_args", []))
-    _resolve_buildrequires(det, resolver)
+    _resolve_buildrequires(det, resolver, prompter)
     _review_buildrequires(det, prompter, disabled_before)
     ctx = _make_context(session, acq, det, tree)
     spec_path = outdir / f"{facts.value('name')}.spec"
@@ -488,7 +538,7 @@ def _load_session(outdir: Path) -> Session | None:
 
 def cmd_build(args: argparse.Namespace) -> int:
     session = _load_session(args.outdir)
-    if session is None:
+    if session is None or _session_repos(session, args) is None:
         return 1
     prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
     return run_build(session, prompter, args)
@@ -496,7 +546,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def cmd_review(args: argparse.Namespace) -> int:
     session = _load_session(args.outdir)
-    if session is None:
+    if session is None or _session_repos(session, args) is None:
         return 1
     prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
     last = next((b for b in reversed(session.data.get("builds", []))
@@ -549,9 +599,10 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
     then build again with %check if the spec has one. Returns (rc, last result)."""
     spec = session.outdir / session.data["spec"]
     name = session.facts.value("name")
-    runner = MockRunner(root=root, log=log)
+    repos = _saved_repos(session)
+    runner = MockRunner(root=root, log=log, addrepos=[r.mock_arg for r in repos])
     runner.check_available()
-    resolver = Resolver(available=False if no_resolve else None)
+    resolver = Resolver(available=False if no_resolve else None, extra_repos=repos)
     tried: list[str] = session.data.setdefault("tried_buildrequires", [])
 
     for attempt in range(1, max_iterations + 1):
@@ -575,6 +626,8 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
                 log("  note: repository queries unavailable; owning only directories "
                     "named after the package")
             h = harvest(result.unpackaged, name, owners=owners)
+            if h.header_only and spec_ships_binaries(spec, session.data.get("files_sub")):
+                undo_header_only(h)
             log(f"\n{len(result.unpackaged)} installed file(s) are not in %files. "
                 "Proposed changes:")
             for line in _describe_harvest(h):
@@ -695,7 +748,8 @@ def run_review(session: Session, result, prompter: Prompter, args) -> bool:
     if args.no_fedora_review:
         return False
     out = rv.run_fedora_review(name, spec, built, session.state_dir / "review",
-                               args.mock_root, log)
+                               args.mock_root, log,
+                               addrepos=[r.mock_arg for r in _saved_repos(session)])
     if out is None:
         log("fedora-review is not installed; skipping it (dnf install fedora-review).")
         return False
@@ -799,11 +853,11 @@ def _suggest_from_log(result, spec: Path, tree: Path, resolver: Resolver,
         return True
     if not proposals:
         for name, evidence in unavailable:
-            log(f"\nMissing dependency {name} is not available in Fedora Rawhide")
+            log(f"\nMissing dependency {name} is not in {resolver.describe()}")
             log(f"    from: {evidence[:100]}")
         if unavailable:
-            log("It needs to be packaged first, disabled with a build option, or "
-                "patched out.")
+            log("Build it first (then pass its repository or session with --addrepo), "
+                "disable it with a build option, or patch it out.")
         return False
     log("\nThe log suggests missing build dependencies:")
     for br, evidence in proposals:
@@ -832,7 +886,7 @@ def _disable_from_log(spec: Path, tree: Path, unavailable: list[tuple[str, str]]
         arg = disable_arg(opt, types)
         if arg in tried:
             continue
-        log(f"\n{name} is not available in Fedora Rawhide; it is controlled by the "
+        log(f"\n{name} is not in the configured repositories; it is controlled by the "
             f"Meson option {opt!r}.")
         log(f"    from: {evidence[:100]}")
         before = spec.read_text()
@@ -890,14 +944,15 @@ _KNOWN_BRS = {"gcc", "gcc-c++", "make", "meson", "cmake", "autoconf", "automake"
               "libtool", "pkgconfig", "python3-devel", "byacc", "flex", "gettext"}
 
 
-def _resolve_buildrequires(det, resolver: Resolver) -> None:
+def _resolve_buildrequires(det, resolver: Resolver, prompter: Prompter | None = None) -> None:
     """Map wanted libraries/headers to packages and drop BRs that don't exist."""
     if not resolver.check_available():
         if det.wants:
             log("  note: repository queries unavailable; library/header checks were "
                 "not mapped to packages")
         return
-    log("Checking BuildRequires against the Rawhide repository...")
+    where = resolver.describe()
+    log(f"Checking BuildRequires against {where}...")
     options = det.extra.get("feature_options", {})
     for want in det.wants:
         br, why = resolve_want(want, resolver)
@@ -910,17 +965,28 @@ def _resolve_buildrequires(det, resolver: Resolver) -> None:
                 log(f"  - {want.origin} {want.names[0]}: {why}; disabling option {opt!r}")
             else:
                 log(f"  ? {want.origin} {' or '.join(want.names)}: {why}")
-    kept = []
-    for br in det.buildrequires:
-        if br in _KNOWN_BRS or resolver.exists(br) is not False:
-            kept.append(br)
+    missing = [br for br in det.buildrequires
+               if br not in _KNOWN_BRS and resolver.exists(br) is False]
+    if not missing:
+        return
+    # Not found anywhere src2spec can look: it may be built next in a stack, or
+    # come from a repository the lookups don't know about. Keep it by default
+    # when extra repositories are configured; plain Rawhide removes it.
+    log(f"\nNothing in {where} provides these BuildRequires:")
+    question = ("Keep them anyway? (Reject removes them; for Meson, the options "
+                "that need them are disabled)")
+    default = "a" if resolver.extra_repos else "r"
+    keep = (prompter.review_list(question, missing, default=default) if prompter
+            else (missing if default == "a" else None)) or []
+    for br in missing:
+        if br in keep:
             continue
+        det.buildrequires.remove(br)
         opt = options.get(br)
         if opt and _disable_option(det, opt):
-            log(f"  - {br}  (not in Rawhide; disabling option {opt!r})")
+            log(f"  - {br}  (removed; disabling option {opt!r})")
         else:
-            log(f"  - {br}  (nothing in Rawhide provides it)")
-    det.buildrequires = kept
+            log(f"  - {br}  (removed)")
 
 
 def _review_buildrequires(det, prompter: Prompter, disabled_before: list[str]) -> None:
@@ -930,7 +996,7 @@ def _review_buildrequires(det, prompter: Prompter, disabled_before: list[str]) -
     new = [a for a in args if a not in disabled_before]
     if new:
         log("\nThese Meson options will be disabled because their dependencies aren't "
-            "in Rawhide:")
+            "available:")
         keep = prompter.review_list("Disable them?", new) or []
         det.extra["meson_args"] = [a for a in args if a not in new or a in keep] + \
             [a for a in keep if a not in args]

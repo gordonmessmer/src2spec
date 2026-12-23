@@ -1,0 +1,192 @@
+import json
+
+import pytest
+
+from src2spec import review as rv
+from src2spec.cli import _resolve_buildrequires, main
+from src2spec.detect.buildsys import Detection
+from src2spec.mock import MockRunner
+from src2spec.prompt import Prompter
+from src2spec.repos import ExtraRepo, RepoError, copr_url, describe, resolve_repo
+from src2spec.resolve import Resolver
+
+
+def test_copr_url():
+    assert copr_url("owner/proj", "fedora-rawhide-x86_64") == \
+        "https://download.copr.fedorainfracloud.org/results/owner/proj/fedora-rawhide-x86_64/"
+    assert copr_url("@grp/proj", "/etc/mock/fedora-43-aarch64.cfg").endswith(
+        "/results/@grp/proj/fedora-43-aarch64/")
+    with pytest.raises(RepoError):
+        copr_url("just-a-name", "fedora-rawhide-x86_64")
+    with pytest.raises(RepoError):
+        copr_url("o/p", "my-custom-config")
+
+
+def test_resolve_repo_urls_and_dirs(tmp_path):
+    assert resolve_repo("https://e.org/repo/", 1) == \
+        ExtraRepo("src2spec-extra-1", "https://e.org/repo/", "https://e.org/repo/",
+                  source="https://e.org/repo/")
+    (tmp_path / "repo" / "repodata").mkdir(parents=True)
+    (tmp_path / "repo" / "repodata" / "repomd.xml").write_text("<repomd/>")
+    r = resolve_repo(str(tmp_path / "repo"), 2)
+    assert r.url == f"file://{tmp_path / 'repo'}" and r.mock_arg == str(tmp_path / "repo")
+    (tmp_path / "plain").mkdir()
+    with pytest.raises(RepoError, match="createrepo_c"):
+        resolve_repo(str(tmp_path / "plain"), 3)
+    with pytest.raises(RepoError):
+        resolve_repo(str(tmp_path / "missing"), 3)
+
+
+def test_resolve_repo_from_session(tmp_path):
+    session = tmp_path / "libfoo"
+    result = session / ".src2spec" / "mock" / "3"
+    result.mkdir(parents=True)
+    (result / "libfoo-1.0-1.fc46.x86_64.rpm").write_text("")
+    state = {"facts": {}, "stages_done": [], "data": {"builds": [
+        {"resultdir": str(session / ".src2spec" / "mock" / "2"), "outcome": "failed"},
+        {"resultdir": str(result), "outcome": "success"}]}}
+    (session / ".src2spec" / "state.json").write_text(json.dumps(state))
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"returncode": 0, "stderr": ""})()
+
+    r = resolve_repo(str(session), 1, run=run)
+    assert calls == [["createrepo_c", "--quiet", str(result)]]
+    assert r.url == f"file://{result}" and "src2spec session" in r.label
+    state["data"]["builds"] = state["data"]["builds"][:1]
+    (session / ".src2spec" / "state.json").write_text(json.dumps(state))
+    with pytest.raises(RepoError, match="no successful build"):
+        resolve_repo(str(session), 1, run=run)
+
+
+def test_describe():
+    assert describe([]) == "Rawhide"
+    assert describe([ExtraRepo("a", "u", "l")]) == "Rawhide and 1 extra repository"
+
+
+def test_resolver_repo_args():
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"returncode": 0, "stdout": "pkg\n"})()
+
+    r = Resolver(run=run, available=True,
+                 extra_repos=[ExtraRepo("src2spec-extra-1", "https://e.org/r/", "x")])
+    r.whatprovides("foo")
+    assert "--repofrompath=src2spec-extra-1,https://e.org/r/" in calls[0]
+    assert "--repo=src2spec-extra-1" in calls[0] and "--repo=rawhide" in calls[0]
+
+
+def test_mock_and_fedora_review_get_repos(tmp_path, monkeypatch):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"returncode": 1})()
+    monkeypatch.setattr("src2spec.mock.subprocess.run", run)
+    monkeypatch.setattr("src2spec.mock.shutil.which", lambda _: "/usr/bin/mock")
+    MockRunner(log=lambda m: None, addrepos=["/repo", "https://e.org/r/"]).build(
+        tmp_path / "x.spec", tmp_path, tmp_path / "out")
+    assert calls[0][-4:] == ["--addrepo", "/repo", "--addrepo", "https://e.org/r/"]
+
+    spec = tmp_path / "x.spec"
+    spec.write_text("Name: x\n")
+    calls.clear()
+    rv.run_fedora_review("x", spec, [], tmp_path / "review", "fedora-rawhide-x86_64",
+                         lambda m: None, run=lambda cmd, **kw: calls.append(cmd) or run(cmd),
+                         addrepos=["/repo"])
+    opts = calls[0][calls[0].index("--mock-options") + 1]
+    assert opts.startswith("--no-cleanup-after --no-clean") and opts.endswith("--addrepo=/repo")
+
+
+class FakeResolver:
+    def __init__(self, missing, extra=()):
+        self.missing, self.extra_repos = set(missing), list(extra)
+
+    def check_available(self):
+        return True
+
+    def exists(self, cap):
+        return cap not in self.missing
+
+    def describe(self):
+        return "Rawhide"
+
+
+def _det():
+    det = Detection(name="meson", score=90, reason="")
+    det.buildrequires = ["gcc", "pkgconfig(libfoo)", "pkgconfig(glib-2.0)"]
+    det.extra["feature_options"] = {"pkgconfig(libfoo)": "foo"}
+    return det
+
+
+def test_missing_buildrequires_removed_for_plain_rawhide():
+    det = _det()
+    _resolve_buildrequires(det, FakeResolver({"pkgconfig(libfoo)"}), Prompter(interactive=False))
+    assert det.buildrequires == ["gcc", "pkgconfig(glib-2.0)"]
+    assert det.extra["meson_args"] == ["-Dfoo=disabled"]
+
+
+def test_missing_buildrequires_kept_with_extra_repos():
+    det = _det()
+    _resolve_buildrequires(det, FakeResolver({"pkgconfig(libfoo)"}, extra=[object()]),
+                           Prompter(interactive=False))
+    assert "pkgconfig(libfoo)" in det.buildrequires
+    assert "meson_args" not in det.extra
+
+
+def test_missing_buildrequires_user_keeps_them(monkeypatch):
+    det = _det()
+    monkeypatch.setattr("builtins.input", lambda *a: "a")
+    _resolve_buildrequires(det, FakeResolver({"pkgconfig(libfoo)"}), Prompter(interactive=True))
+    assert "pkgconfig(libfoo)" in det.buildrequires
+
+
+def test_repos_saved_in_session(meson_tree, tmp_path):
+    from src2spec.state import Session
+    repo = tmp_path / "repo"
+    (repo / "repodata").mkdir(parents=True)
+    (repo / "repodata" / "repomd.xml").write_text("<repomd/>")
+    out = tmp_path / "out"
+    assert main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
+                 "--summary", "S", "--url", "https://e.org", "--addrepo", str(repo),
+                 "--copr", "me/stack"]) == 0
+    repos = Session.load(out).data["repos"]
+    assert [r["url"] for r in repos] == [
+        f"file://{repo}",
+        "https://download.copr.fedorainfracloud.org/results/me/stack/fedora-rawhide-x86_64/"]
+    assert main(["new", str(meson_tree), "-o", str(tmp_path / "bad"), "-y", "--no-build",
+                 "--addrepo", str(tmp_path / "nope")]) == 1
+
+
+def test_session_repo_reindexed_and_not_duplicated(meson_tree, tmp_path, monkeypatch):
+    """A session used as a repository follows its latest successful build."""
+    from src2spec import repos as repos_mod
+    from src2spec.state import Session
+    lib = tmp_path / "libfoo"
+    builds = []
+    for n in (1, 2):
+        d = lib / ".src2spec" / "mock" / str(n)
+        d.mkdir(parents=True)
+        (d / f"libfoo-1.{n}-1.x86_64.rpm").write_text("")
+        builds.append({"resultdir": str(d), "outcome": "success"})
+    state = {"facts": {}, "stages_done": [], "data": {"builds": builds[:1]}}
+    (lib / ".src2spec" / "state.json").write_text(json.dumps(state))
+    monkeypatch.setattr(repos_mod.shutil, "which", lambda _: "/usr/bin/createrepo_c")
+    monkeypatch.setattr(repos_mod.subprocess, "run",
+                        lambda *a, **k: type("P", (), {"returncode": 0, "stderr": ""})())
+    out = tmp_path / "out"
+    args = ["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
+            "--summary", "S", "--url", "https://e.org", "--addrepo", str(lib)]
+    assert main(args) == 0
+    assert Session.load(out).data["repos"][0]["url"].endswith("/mock/1")
+    # libfoo is rebuilt; Bar is rebuilt with the same --addrepo.
+    state["data"]["builds"] = builds
+    (lib / ".src2spec" / "state.json").write_text(json.dumps(state))
+    # (review loads the repositories, then stops: there's no build to review)
+    assert main(["review", str(out), "-y", "--addrepo", str(lib)]) == 1
+    repos = Session.load(out).data["repos"]
+    assert len(repos) == 1 and repos[0]["url"].endswith("/mock/2")

@@ -246,3 +246,22 @@ def test_apply_harvest_directory_requires(tmp_path):
     assert "Requires: gnustep-filesystem" in changes
     # Applying again adds nothing.
     assert not [c for c in apply_harvest(spec, h, "hello") if "Requires" in c]
+
+
+def test_later_round_of_headers_keeps_library_layout(tmp_path):
+    """Round 1 packages a library; round 2 finds only a header. That must not
+    turn the spec into a header-only layout (noarch -devel, no base package)."""
+    from src2spec.files import undo_header_only
+    spec = tmp_path / "hello.spec"
+    spec.write_text(SPEC)
+    apply_harvest(spec, harvest(["/usr/lib64/libhello.so.1.0", "/usr/lib64/libhello.so"],
+                                "hello"), "hello")
+    h = harvest(["/usr/include/hello.h"], "hello")
+    assert h.header_only                     # on its own, it looks header-only
+    apply_harvest(spec, h, "hello")          # apply_harvest guards against it ...
+    text = spec.read_text()
+    assert "noarch" not in text and "-static" not in text and "debug_package" not in text
+    assert "%files\n" in text and "%{_libdir}/libhello.so.1{,.*}" in text
+    assert "%files devel\n%{_libdir}/libhello.so\n%{_includedir}/%{name}.h\n" in text
+    undo_header_only(h)                      # ... and so does the CLI, before showing it
+    assert not h.header_only and h.devel == ["%{_includedir}/%{name}.h"]

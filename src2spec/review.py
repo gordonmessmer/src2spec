@@ -494,10 +494,19 @@ def parse_review_json(data) -> tuple[list[ReviewItem], list[str]]:
     return items, problems
 
 
+# fedora-review's own default for --mock-options (settings.py).
+FEDORA_REVIEW_MOCK_DEFAULTS = ("--no-cleanup-after --no-clean "
+                               "--plugin-option=tmpfs:keep_mounted=True")
+
+
 def run_fedora_review(name: str, spec: Path, rpms: list[Path], workdir: Path,
                       root: str, log: Callable[[str], None],
-                      run: Callable = subprocess.run) -> tuple[list[ReviewItem], Path] | None:
-    """Run `fedora-review --prebuilt`; return (items, report path) or None."""
+                      run: Callable = subprocess.run,
+                      addrepos: list[str] | None = None) -> tuple[list[ReviewItem], Path] | None:
+    """Run `fedora-review --prebuilt`; return (items, report path) or None.
+
+    Extra repositories go to fedora-review's mock through --mock-options,
+    which replaces its defaults, so those are repeated."""
     if run is subprocess.run and shutil.which("fedora-review") is None:
         return None
     if workdir.exists():
@@ -508,8 +517,11 @@ def run_fedora_review(name: str, spec: Path, rpms: list[Path], workdir: Path,
         shutil.copy2(rpm, workdir / rpm.name)
     log(f"Running fedora-review (takes a few minutes); output in {workdir}")
     with (workdir / "fedora-review.log").open("w") as out:
-        proc = run(["fedora-review", "-n", name, "--prebuilt", "-B", "-m", root],
-                   cwd=workdir, stdout=out, stderr=subprocess.STDOUT, text=True)
+        cmd = ["fedora-review", "-n", name, "--prebuilt", "-B", "-m", root]
+        if addrepos:
+            opts = [FEDORA_REVIEW_MOCK_DEFAULTS] + [f"--addrepo={r}" for r in addrepos]
+            cmd += ["--mock-options", " ".join(opts)]
+        proc = run(cmd, cwd=workdir, stdout=out, stderr=subprocess.STDOUT, text=True)
     report = workdir / f"review-{name}" / "review.json"
     if not report.is_file():
         log(f"fedora-review failed (exit {proc.returncode}); see "

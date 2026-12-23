@@ -100,6 +100,11 @@ def apply_harvest(spec_path: Path, h: Harvest, name: str,
                                      body + new + [""])
                 changes += [f"%install: {ln}" for ln in new]
 
+        if h.header_only and _ships_binaries(secs, files_sub):
+            from ..files import undo_header_only
+            from dataclasses import replace
+            h = replace(h, notes=list(h.notes), requires=dict(h.requires))
+            undo_header_only(h)
         if h.header_only or _is_header_only_spec(secs):
             changes += _apply_header_only(secs, h, files_sub)
             h = _merged_into_devel(h)
@@ -202,6 +207,21 @@ def add_requires(spec_path: Path, reqs: list[str]) -> list[str]:
     lines[anchor + 1:anchor + 1] = insert
     spec_path.write_text("".join(lines) + sep + rest)
     return new
+
+
+def _ships_binaries(secs, files_sub: str | None) -> bool:
+    """The spec already packages more than license/doc files in its base package."""
+    idx = _find(secs, "files", files_sub)
+    if idx is None:
+        return False
+    return any(ln.strip() and not ln.lstrip().startswith(("%license", "%doc", "#"))
+               for ln in _body(secs[idx]))
+
+
+def spec_ships_binaries(spec_path: Path, files_sub: str | None = None) -> bool:
+    spec = Specfile(str(spec_path), autosave=False)
+    with spec.sections() as secs:
+        return _ships_binaries(secs, files_sub)
 
 
 def _merge_main_files(secs, idx: int, h: Harvest, lang_files: list[str],
