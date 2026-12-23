@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import jinja2
 
 from ..detect.buildsys import available_names
+from ..licscan import split_and, wrap_term
 
 
 @dataclass
@@ -37,6 +38,7 @@ class SpecContext:
     bs: dict = field(default_factory=dict)   # detector-specific template inputs
     files_header: str = "%files"
     license_in_files: bool = True
+    license_comment: list[str] = field(default_factory=list)   # lines above License:
 
 
 def _env() -> jinja2.Environment:
@@ -74,6 +76,18 @@ def _fill_prose(text: str, width: int) -> str:
     return textwrap.fill(text, width)
 
 
+TAG_INDENT = " " * 16
+
+
+def license_tag_value(expr: str, width: int = 79) -> str:
+    """The License: value; long AND lists become a multi-line %{shrink:...}."""
+    terms = split_and(expr)
+    if len(TAG_INDENT) + len(expr) <= width or len(terms) < 2:
+        return expr
+    body = " AND\n".join(TAG_INDENT + wrap_term(t) for t in terms)
+    return "%{shrink:\n" + body + "\n" + TAG_INDENT + "}"
+
+
 def _sort_buildrequires(brs: list[str]) -> list[str]:
     """Toolchain first, then the rest alphabetically (a common Fedora layout)."""
     toolchain = [b for b in brs if b in {"gcc", "gcc-c++", "gcc-gfortran", "make", "meson",
@@ -106,6 +120,7 @@ def render(ctx: SpecContext) -> str:
         description=wrap_description(ctx.description),
         buildrequires=_sort_buildrequires(ctx.buildrequires),
         setup_args=setup_args,
+        license_value=license_tag_value(ctx.license),
     )
     return _normalize_blank_lines(out)
 

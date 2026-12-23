@@ -130,6 +130,10 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
 
 - Libraries installed to /usr/lib by build systems that ignore libdir: suggest
   the right configure/Make option instead of only warning (CMake is handled).
+- Archive URLs don't yield a version from the file name (htop-3.4.1.tar.xz);
+  projects whose configure.ac builds the version from m4 macros (htop) then
+  need `--pkg-version`. Propose the name/version from the archive name and
+  top directory at MEDIUM.
 - `-doc` and plugin subpackage splits (deferred from M4; header-only libraries
   are in M7).
 - README summaries can pick an unhelpful sentence (ani-cli: "ani-cli is on
@@ -241,26 +245,34 @@ points at the GPLv2 text, so a human decision remains necessary);
 **askalono** (one license text -> SPDX ID with a score; COPYING ->
 `GPL-2.0-only`, 0.988); **reuse** (REUSE-layout projects); **licensecheck**.
 
-- [ ] Run scancode in the mock chroot (static, but keeps a large dependency
-      and untrusted input off the host); askalono / licensecheck as faster
-      fallbacks when scancode isn't wanted (`--license-scan=...`).
-- [ ] Summarize by license and directory, leaving out files that don't end
-      up in binary packages (tests, CI, `LICENSES/`, build scripts) — the
-      License tag covers what's shipped. Heuristic, so the user confirms it;
-      later, refine with the harvested file list (which sources produced
-      installed files is not knowable in general).
-- [ ] Present the breakdown for the user's decision, never at HIGH
-      confidence. Flag common conflicts: "or later" headers pointing at an
-      "only" license text, bundled directories under other licenses, files
-      with no license information, licenses not allowed in Fedora.
-- [ ] Record the reasoning in the spec: a comment above License: naming
-      which parts carry which license (common Fedora practice), and
-      `%{shrink:...}` for long expressions. Verified: rpm 6.0.2 expands it to
-      one line, rpmlint accepts it, packit's specfile exposes the expanded
-      value, and license-validate approves the result; fedora-review expands
-      tags before validating (from its source; not yet run end to end).
-- [ ] Validate with `license-validate` when installed (what fedora-review
-      uses), keeping the fedora-license-data check as the fallback.
+- [x] Run scancode in the mock chroot (static, but keeps a large dependency
+      and untrusted input off the host): a dedicated chroot
+      (`--uniqueext src2spec-scan`) kept between runs; the JSON is cached in
+      the session. `--no-license-scan` skips it; without mock it's skipped
+      with a warning.
+- [x] Only matches found in the file itself count: scancode follows "see
+      COPYING" references and adds the referenced text, which is where htop's
+      "GPL-2.0-or-later AND GPL-2.0-only" came from. Partial matches (<80%
+      coverage) are dropped.
+- [x] Summarize by license and directory, leaving out files that don't end
+      up in binary packages (tests, CI, docs, `LICENSES/`, build machinery,
+      code for other operating systems). Bundled/vendored code counts.
+- [x] Present the breakdown before the License question; a scan result that
+      differs from the detected license replaces it at LOW confidence, so
+      the user decides (values from the command line are kept). Notes: "or
+      later" headers next to an "only" license text, files that really are
+      "only" (htop's linux/IOPriority.h), scancode-specific LicenseRef terms,
+      files without notices, licenses not allowed in Fedora.
+- [x] Record the reasoning in the spec: a comment above License: naming
+      which parts carry which license (only when the final tag is the
+      scanned expression), and a multi-line `%{shrink:...}` when the tag
+      would pass 79 columns.
+- [x] Validate with `license-validate` when installed (what fedora-review
+      uses), alongside the fedora-license-data check.
+- [ ] askalono / licensecheck as faster fallbacks when mock or scancode
+      isn't wanted.
+- [ ] Refine "likely shipped" with the harvested file list after the first
+      build (e.g. drop a bundled directory that isn't compiled).
 
 ## Python bindings and the registry handoff
 

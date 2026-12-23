@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -157,3 +159,14 @@ def first_error(expr: str) -> str | None:
         if p.severity == "error":
             return p.message
     return None
+
+
+def license_validate(expr: str, run=subprocess.run) -> bool | None:
+    """Ask license-validate (what fedora-review uses); None if it isn't installed."""
+    if run is subprocess.run and shutil.which("license-validate") is None:
+        return None
+    try:
+        proc = run(["license-validate", expr], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.returncode == 0

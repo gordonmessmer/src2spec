@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -10,10 +11,11 @@ import sys
 import tarfile
 from pathlib import Path
 
-from . import __version__, licenses
+from . import __version__, licenses, licscan
 from .acquire import (Acquired, AcquireError, acquire, expand, is_archive_name,
                       repo_name_from_url, source_filename, _name_from_archive)
 from .detect import metadata
+from .detect.license import detect_licenses
 from .detect.fedora import check_fedora
 from .detect.registry import find_registry_matches
 from .detect.buildsys import available_names, detect_build_systems
@@ -101,6 +103,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--no-fedora-check", action="store_true",
                       help="don't check whether Fedora already has this package or an "
                            "open review request for it")
+    mode.add_argument("--no-license-scan", action="store_true",
+                      help="don't scan every file's license with scancode (run in a "
+                           "mock chroot; adds a minute or more)")
     _add_build_args(mode)
     new.set_defaults(func=cmd_new)
 
@@ -265,6 +270,11 @@ def cmd_new(args: argparse.Namespace) -> int:
         if rc is not None:
             return rc
 
+    # 2c. Per-file license scan
+    scan = None
+    if not args.no_license_scan:
+        scan = _license_scan(session, tree, args.mock_root)
+
     # 3. Confirm (answers are saved even if interrupted, for resuming)
     def fedora_check(name: str) -> bool:
         if args.no_fedora_check or session.data.get("fedora_ack") == name:
@@ -274,7 +284,7 @@ def cmd_new(args: argparse.Namespace) -> int:
         session.data["fedora_ack"] = name
         return True
     try:
-        det = _confirm(facts, prompter, detections, fedora_check)
+        det = _confirm(facts, prompter, detections, fedora_check, scan)
     finally:
         session.save()
     if det is None:
@@ -380,7 +390,7 @@ def _fedora_check(name: str, project_url: str | None, prompter: Prompter) -> boo
     return prompter.yes_no("Continue writing a new spec anyway?", default=False)
 
 
-def _confirm(facts, prompter: Prompter, detections, fedora_check=None):
+def _confirm(facts, prompter: Prompter, detections, fedora_check=None, scan=None):
     """Confirm facts; returns the chosen Detection, or None if the user stopped."""
     log("\nPackage information:")
     detected = [d.name for d in detections]
@@ -413,11 +423,16 @@ def _confirm(facts, prompter: Prompter, detections, fedora_check=None):
         facts.set_user("summary", tidy, source=f"{facts.get('summary').source}, tidied")
     for w in warnings:
         log(f"  warning: {w}")
+    if scan is not None:
+        _show_license_scan(scan, facts)
     _flag_invalid_license(facts)
     license_expr = prompter.confirm_fact(facts, "license", "License (SPDX)",
                                          validate=licenses.first_error)
     for problem in licenses.check(license_expr):
         log(f"  {problem.severity}: {problem.message}")
+    if licenses.license_validate(license_expr) is False:
+        log("  warning: license-validate (which fedora-review uses) rejects this "
+            "expression")
     prompter.confirm_fact(facts, "url", "URL")
     prompter.confirm_fact(facts, "description", "Description", multiline=True)
     return det
@@ -918,6 +933,60 @@ def _confirm_scripts(facts, prompter: Prompter, det) -> None:
         det.buildrequires.remove("python3-devel")
 
 
+def _license_scan(session: Session, tree: Path, root: str):
+    """Scan per-file licenses (cached in the session); returns a ScanSummary or None.
+
+    A scan result that differs from the detected license replaces it at LOW
+    confidence, so the user decides; values given on the command line or
+    confirmed earlier are kept.
+    """
+    out = session.state_dir / "scancode.json"
+    if out.is_file():
+        try:
+            data = json.loads(out.read_text())
+        except ValueError:
+            data = None
+    else:
+        data = None
+    if data is None:
+        log("\nScanning file licenses with scancode in a mock chroot "
+            "(--no-license-scan skips this)")
+        try:
+            data = licscan.run_scancode(tree, root, out, log)
+        except licscan.ScanError as e:
+            log(f"  warning: license scan skipped: {e}")
+            return None
+    summary = licscan.summarize(licscan.parse_scancode(data))
+    summary.texts = [(m.spdx, m.file) for m in detect_licenses(tree)]
+    REPORT.license_scan = summary.to_json()
+    expr = summary.expression
+    session.data["license_scan"] = {"expression": expr, "comment": summary.comment_lines()}
+    facts = session.facts
+    current = facts.get("license")
+    if expr and (current is None or current.value != expr):
+        src = "scancode, per-file"
+        if current is not None and current.value:
+            src += f" (detected earlier: {current.value})"
+        facts.replace("license", expr, src, C.LOW)
+    return summary
+
+
+def _show_license_scan(scan, facts) -> None:
+    log(f"\n  License scan ({sum(len(g.files) for g in scan.groups) + len(scan.unlicensed)} "
+        f"files that are likely installed; {sum(scan.excluded.values())} left out):")
+    for g in scan.groups:
+        log(f"    {len(g.files):>5}  {g.expression}  ({g.where()})")
+    if scan.excluded:
+        log("    left out: " + ", ".join(f"{reason} ({n})" for reason, n
+                                        in sorted(scan.excluded.items())))
+    for finding in licscan.findings(scan, scan.texts, licenses.check):
+        log(f"  note: {finding}")
+    current = facts.get("license")
+    if current is not None and scan.expression and current.value != scan.expression:
+        log(f"  note: the scan suggests {scan.expression}; keeping {current.value} "
+            f"({current.source})")
+
+
 def _flag_invalid_license(facts) -> None:
     """Make sure a detected license that fails validation is shown to the user."""
     f = facts.get("license")
@@ -1009,6 +1078,10 @@ def _make_context(session: Session, acq: Acquired, det, tree: Path) -> SpecConte
         # %pyproject_save_files -l puts the license files in %{pyproject_files}.
         license_in_files = not facts.value("license_files")
     session.data["files_sub"] = files_sub
+    # Explain a multi-license tag, unless the user chose a different expression.
+    scan = session.data.get("license_scan") or {}
+    license_comment = scan.get("comment", []) \
+        if scan.get("expression") == facts.value("license") else []
     return SpecContext(
         name=name, version=version_field, summary=facts.value("summary"),
         license=facts.value("license"), url=facts.value("url") or "",
@@ -1018,7 +1091,8 @@ def _make_context(session: Session, acq: Acquired, det, tree: Path) -> SpecConte
         has_tests=det.has_tests, noarch=det.arch_independent, globals=globals_,
         setup_dir=setup_dir, tarbomb=acq.setup_dir is None and acq.kind != "local-dir",
         autospec=autospec, packager="" if autospec else default_packager(),
-        bs=bs, files_header=files_header, license_in_files=license_in_files)
+        bs=bs, files_header=files_header, license_in_files=license_in_files,
+        license_comment=license_comment)
 
 
 def _finalize_source0(session: Session, acq: Acquired, macros: dict[str, str]) -> str:

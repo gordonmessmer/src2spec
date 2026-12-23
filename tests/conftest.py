@@ -12,6 +12,14 @@ def offline(monkeypatch):
     monkeypatch.setattr(cli, "check_fedora", lambda *a, **k: FedoraStatus())
     # pytest's stdin isn't a terminal; interactive tests feed input() instead.
     monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+    # No mock in unit tests: no scancode run, no license-validate subprocess.
+    monkeypatch.setattr(cli.licscan, "run_scancode", _no_scancode)
+    monkeypatch.setattr(cli.licenses, "license_validate", lambda expr: None)
+
+
+def _no_scancode(*a, **k):
+    from src2spec.licscan import ScanError
+    raise ScanError("not available in unit tests")
 
 
 @pytest.fixture

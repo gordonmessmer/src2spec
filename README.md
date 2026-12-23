@@ -29,7 +29,7 @@ src2spec needs:
 - **always:** Python 3.12 or later, `python3-jinja2`, `python3-specfile`,
   `git` and `fedora-license-data`.
 - **to look up dependencies in the Rawhide repositories:** `dnf`.
-- **to build and review:** `mock`, `rpmlint` and `fedora-review`.
+- **to scan licenses, build and review:** `mock`, `rpmlint` and `fedora-review`.
 - **to build in mock:** your user must be in the `mock` group.
 
 ## Usage
@@ -52,7 +52,14 @@ these steps:
    `--no-registry-check` and `--no-fedora-check`.
 3. Detect metadata and the build system. When several build systems are
    present, you choose one.
-4. Write the spec and start the build loop. `--no-build` stops after the
+4. Scan every file's license with scancode, in a separate mock chroot. Tests,
+   docs, build machinery and code for other operating systems are left out,
+   since the License: tag covers what's installed. You see the breakdown
+   (which license applies where, and anything a reviewer is likely to ask
+   about) before you confirm the License tag. When more than one license
+   applies, the spec gets a comment that says which parts carry which
+   license. `--no-license-scan` skips the scan.
+5. Write the spec and start the build loop. `--no-build` stops after the
    spec is written.
 
 Every detected value has a confidence level. src2spec only asks about values

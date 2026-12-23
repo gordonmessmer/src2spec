@@ -27,6 +27,7 @@ class Report:
     rpmlint: dict[str, Any] | None = None
     fedora_review: dict[str, Any] | None = None
     handoff: dict[str, Any] | None = None
+    license_scan: dict[str, Any] | None = None
     fedora_status: list[str] = field(default_factory=list)
     stopped_reason: str | None = None
 

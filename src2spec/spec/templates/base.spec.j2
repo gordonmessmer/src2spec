@@ -9,7 +9,10 @@ Version:        {{ version }}
 Release:        {{ "%autorelease" if autospec else "1%{?dist}" }}
 Summary:        {{ summary }}
 
-License:        {{ license }}
+{% for line in license_comment %}
+# {{ line }}
+{% endfor %}
+License:        {{ license_value }}
 URL:            {{ url }}
 Source0:        {{ source0 }}
 {% if noarch %}
