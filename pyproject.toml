@@ -10,10 +10,23 @@ readme = "README.md"
 license = "0BSD"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
+authors = [{name = "Gordon Messmer", email = "gmessmer@redhat.com"}]
+keywords = ["rpm", "spec", "fedora", "packaging", "mock"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: System :: Software Distribution",
+]
 dependencies = ["jinja2>=3.1", "specfile>=0.30"]
 
 [project.urls]
 Homepage = "https://github.com/gordonmessmer/src2spec"
+Issues = "https://github.com/gordonmessmer/src2spec/issues"
 
 [project.optional-dependencies]
 test = ["pytest"]

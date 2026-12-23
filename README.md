@@ -22,7 +22,16 @@ one. Read the spec before you submit it.
 ## Installation
 
     sudo dnf install src2spec            # once packaged
+    pip install src2spec                 # from PyPI
     pip install .                        # from a checkout
+
+src2spec runs on Fedora and related distributions. Its `specfile` dependency
+uses the system's rpm Python bindings (`python3-rpm`), which pip can't
+install. In a virtual environment, create it with `--system-site-packages`
+so those bindings are visible:
+
+    python3 -m venv --system-site-packages ~/.venvs/src2spec
+    ~/.venvs/src2spec/bin/pip install src2spec
 
 src2spec needs:
 

@@ -1,0 +1,4 @@
+# setuptools only picks up tests/test_*.py by itself.
+include tests/conftest.py
+include tests/integration/*.sh
+include PLAN.md
