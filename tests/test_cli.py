@@ -197,3 +197,26 @@ def test_local_file_name_for_tag_archives():
     assert _local_file_name("https://e.org/dl/%{version}.zip", m) == \
         "https://e.org/dl/%{version}.zip#/%{name}-%{version}.zip"
     assert _local_file_name(tag + "#/x.tar.gz", m) == tag + "#/x.tar.gz"
+
+
+def test_description_options(meson_tree, tmp_path):
+    out = tmp_path / "out"
+    assert main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
+                 "--summary", "S", "--url", "https://e.org",
+                 "--description", "A greeter that says hello."]) == 0
+    assert "%description\nA greeter that says hello.\n" in (out / "hello.spec").read_text()
+    f = tmp_path / "desc.txt"
+    f.write_text("From a file.\n")
+    out2 = tmp_path / "out2"
+    assert main(["new", str(meson_tree), "-o", str(out2), "-y", "--no-build", "--no-resolve",
+                 "--summary", "S", "--url", "https://e.org", "--description-file", str(f)]) == 0
+    assert "%description\nFrom a file.\n" in (out2 / "hello.spec").read_text()
+
+
+def test_tidied_summary_is_shown(meson_tree, tmp_path, capsys):
+    out = tmp_path / "out"
+    assert main(["new", str(meson_tree), "-o", str(out), "-y", "--no-build", "--no-resolve",
+                 "--summary", "A friendly greeter.", "--url", "https://e.org"]) == 0
+    err = capsys.readouterr().err
+    assert "A friendly greeter.\n  → Friendly greeter" in err
+    assert "Summary:        Friendly greeter\n" in (out / "hello.spec").read_text()

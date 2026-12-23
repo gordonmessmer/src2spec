@@ -275,9 +275,11 @@ def fix_spelling(ctx: FixContext, findings) -> bool:
     words = sorted({m[1] for f in findings if (m := re.match(r"\('([^']+)'", f.detail))})
     if not words:
         return False
-    if not ctx.prompter.yes_no(
-            f"rpmlint doesn't know: {', '.join(words)}. If these are correct, add "
-            f"filters to {ctx.rpmlintrc.name}?", default=False):
+    ctx.prompter.say(f"rpmlint's dictionary doesn't know these words; filters for the "
+                     f"correct ones can go in {ctx.rpmlintrc.name}:")
+    words = ctx.prompter.review_list("Add filters? (edit to choose words)", words,
+                                     default="r")
+    if not words:
         return False
     existing = ctx.rpmlintrc.read_text() if ctx.rpmlintrc.is_file() else ""
     lines = [f'addFilter("spelling-error \\\\(\'{re.escape(w)}\'")' for w in words]

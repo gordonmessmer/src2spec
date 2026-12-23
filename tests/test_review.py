@@ -89,7 +89,7 @@ def test_spelling_filter(tmp_path, monkeypatch):
     spec = tmp_path / "hello.spec"
     spec.write_text(SPEC)
     p = Prompter(interactive=True)
-    monkeypatch.setattr(p, "yes_no", lambda q, default=True: True)
+    monkeypatch.setattr("builtins.input", lambda *a: "a")
     ctx = rv.FixContext(spec=spec, name="hello", build_system="meson", prompter=p,
                         rpmlintrc=tmp_path / "hello.rpmlintrc")
     fs = [f for f in rv.parse_rpmlint(LINT) if f.check == "spelling-error"]

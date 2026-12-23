@@ -153,35 +153,40 @@ Found by `tests/integration/run-projects.sh`; fixed items are covered by unit te
 Today only the package metadata can be edited, and only when it's prompted for;
 most later decisions are yes/no, and some are made without asking. Goal: one
 consistent "accept / edit / reject" interaction wherever src2spec proposes a
-value or a change, with `-y` accepting everything as now. Until then, editing
-the spec between steps works (later edits preserve user changes).
+value or a change, with `-y` accepting everything as now. Editing the spec
+between steps also works (later edits preserve user changes).
 
 Metadata:
 - [x] Ask when more than one build system is detected (M7: the top-scoring
       one is recorded at LOW confidence, so it's prompted; `-y` still takes the
       top score).
-- [ ] Show the tidied summary (period, leading name or article removed,
-      shortened) before applying it, instead of changing the user's answer
-      silently.
-- [ ] Add `--description` (or `--description-file`) alongside the other
-      metadata flags.
-- [ ] Add `--review-all` to `src2spec build` and `src2spec review`.
+- [x] Show the tidied summary (period, leading name or article removed,
+      shortened) before applying it: Enter accepts, or type a replacement.
+- [x] `--description` / `--description-file` alongside the other metadata
+      flags.
+- [x] `--review-all` for `src2spec build` and `src2spec review` (asks about
+      routine changes too).
 
-Lists (accept all / reject all / edit in `$EDITOR`):
-- [ ] BuildRequires from static detection (`_resolve_buildrequires`), shown for
-      confirmation like the metadata, so `--review-all` covers them.
-- [ ] BuildRequires suggested from build-failure logs (currently yes/no for the
-      whole list).
-- [ ] Harvested `%files` (currently yes/no for the whole list).
-- [ ] Meson feature options disabled before the first build because a
-      dependency isn't in Rawhide (currently automatic, no prompt).
-- [ ] rpmlint spelling filters: choose per word (currently one yes/no).
+Lists (`Prompter.review_list`: accept / edit in `$EDITOR` / reject):
+- [x] BuildRequires from static detection, editable with `--review-all`.
+- [x] BuildRequires suggested from build-failure logs; rejected suggestions
+      aren't proposed again.
+- [x] BuildRequires that can't be installed: choose which to remove.
+- [x] Meson feature options disabled before the first build because a
+      dependency isn't in Rawhide (was automatic).
+- [x] rpmlint spelling filters: choose the words (default: none).
 
-Spec changes (show diff; accept / reject / edit the result in `$EDITOR`):
-- [ ] Harvest edits, review fixes, and the doc-conflict move (the latter is
-      currently automatic).
+Spec changes (`Prompter.review_change`: diff, then accept / edit the result in
+`$EDITOR` / reject):
+- [x] Harvested `%files` and subpackages, review fixes, Meson options from
+      build logs, and the doc-conflict move (was automatic).
+- [x] Routine changes (debuginfo off for header-only builds, the test
+      handling chosen at the prompt) show the diff and are only asked about
+      with `--review-all`.
 - [ ] Source0 / `%autosetup -n` / URL macroization and the packager name:
-      shown with the metadata rather than only in the written spec.
+      shown with the metadata rather than only in the written spec. (Computed
+      after confirmation, with side effects: the tarball is copied under the
+      expanded Source0 name, so an edit has to rename it too.)
 
 ## Package sources beyond Rawhide (Copr stacks, local chains)
 

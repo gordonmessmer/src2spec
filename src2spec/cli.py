@@ -86,6 +86,10 @@ def build_parser() -> argparse.ArgumentParser:
     meta.add_argument("--summary")
     meta.add_argument("--license", metavar="SPDX")
     meta.add_argument("--url")
+    desc = meta.add_mutually_exclusive_group()
+    desc.add_argument("--description", help="the %%description text")
+    desc.add_argument("--description-file", type=Path, metavar="FILE",
+                      help="read the %%description text from FILE")
     meta.add_argument("--build-system", choices=available_names())
     meta.add_argument("--tag", help="upstream git tag to package (default: latest release)")
     mode = new.add_argument_group("behaviour")
@@ -117,6 +121,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="session directory (default: current directory)")
     build.add_argument("-y", "--non-interactive", action="store_true",
                        help="apply harvested file lists without asking")
+    build.add_argument("--review-all", action="store_true",
+                       help="also ask about routine spec changes (debuginfo, test "
+                            "handling diffs)")
     _add_build_args(build)
     build.set_defaults(func=cmd_build)
 
@@ -127,6 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="session directory (default: current directory)")
     review.add_argument("-y", "--non-interactive", action="store_true",
                         help="apply automatic fixes without asking")
+    review.add_argument("--review-all", action="store_true",
+                        help="also ask about routine spec changes")
     _add_build_args(review)
     review.set_defaults(func=cmd_review)
     return p
@@ -227,9 +236,17 @@ def cmd_new(args: argparse.Namespace) -> int:
     facts = session.facts
     for key, value in (("name", args.name), ("version", args.pkg_version),
                        ("summary", args.summary), ("license", args.license),
-                       ("url", args.url), ("build_system", args.build_system)):
+                       ("url", args.url), ("build_system", args.build_system),
+                       ("description", args.description)):
         if value:
             facts.set_user(key, value, source="command line")
+    if args.description_file:
+        try:
+            text = args.description_file.read_text().strip()
+        except OSError as e:
+            log(f"error: can't read {args.description_file}: {e}")
+            return 1
+        facts.set_user("description", text, source=str(args.description_file))
     session.data["autospec"] = not args.no_autospec
     session.data["source"] = args.source
     session.save()
@@ -305,7 +322,9 @@ def cmd_new(args: argparse.Namespace) -> int:
     for note in det.notes:
         log(f"  note: {note}")
     resolver = Resolver(available=False if args.no_resolve else None)
+    disabled_before = list(det.extra.get("meson_args", []))
     _resolve_buildrequires(det, resolver)
+    _review_buildrequires(det, prompter, disabled_before)
     ctx = _make_context(session, acq, det, tree)
     spec_path = outdir / f"{facts.value('name')}.spec"
     spec_path.write_text(render(ctx))
@@ -428,7 +447,12 @@ def _confirm(facts, prompter: Prompter, detections, fedora_check=None, scan=None
                                     validate=_validate_summary)
     tidy, warnings = metadata.tidy_summary(summary, name)
     if tidy != summary:
-        facts.set_user("summary", tidy, source=f"{facts.get('summary').source}, tidied")
+        why = ("tidied for Fedora (capitalized; no trailing period, leading name or "
+               "article; at most 79 characters)")
+        chosen = prompter.offer("Summary", summary, tidy, why, validate=_validate_summary)
+        source = facts.get("summary").source
+        facts.set_user("summary", chosen,
+                       source=f"{source}, tidied" if chosen == tidy else "user")
     for w in warnings:
         log(f"  warning: {w}")
     if scan is not None:
@@ -466,7 +490,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     session = _load_session(args.outdir)
     if session is None:
         return 1
-    prompter = Prompter(interactive=not args.non_interactive)
+    prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
     return run_build(session, prompter, args)
 
 
@@ -474,7 +498,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     session = _load_session(args.outdir)
     if session is None:
         return 1
-    prompter = Prompter(interactive=not args.non_interactive)
+    prompter = Prompter(interactive=not args.non_interactive, review_all=args.review_all)
     last = next((b for b in reversed(session.data.get("builds", []))
                  if b["outcome"] == Outcome.SUCCESS.value), None)
     if last is None or not Path(last["resultdir"]).is_dir():
@@ -535,14 +559,14 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
                               nocheck=True)
         _record(session, result, nocheck=True)
         if result.outcome is Outcome.SUCCESS:
-            if _fix_doc_conflict(result, spec):
+            if _fix_doc_conflict(result, spec, prompter):
                 log("Rebuilding to collect the documentation.")
                 continue
             log("Build succeeded.")
             remove_todo(spec)
             break
         if result.outcome is Outcome.UNPACKAGED:
-            _fix_doc_conflict(result, spec)
+            _fix_doc_conflict(result, spec, prompter)
             h = harvest(result.unpackaged, name)
             log(f"\n{len(result.unpackaged)} installed file(s) are not in %files. "
                 "Proposed changes:")
@@ -550,29 +574,33 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
                 log(f"  {line}")
             for note in h.notes:
                 log(f"  note: {note}")
-            if not prompter.yes_no("Apply these changes to the spec?", default=True):
+            before = spec.read_text()
+            apply_harvest(spec, h, name, files_sub=session.data.get("files_sub"))
+            if not prompter.review_change(spec, before, "Apply these changes to the spec?"):
                 log(f"Spec left unchanged; see {result.build_log}")
                 return 1, result
-            apply_harvest(spec, h, name, files_sub=session.data.get("files_sub"))
             log(f"Updated {spec.name}; rebuilding.")
             continue
         if result.outcome is Outcome.DEPS_UNRESOLVED:
             log("\nThese BuildRequires could not be installed in the buildroot:")
-            for br in result.unresolved:
-                log(f"  {br}")
-            if prompter.yes_no("Remove them from the spec and rebuild?", default=True):
-                removed = remove_buildrequires(spec, result.unresolved)
+            drop = prompter.review_list("Remove them from the spec and rebuild?",
+                                        result.unresolved)
+            if drop:
+                removed = remove_buildrequires(spec, drop)
                 if removed:
                     log(f"Removed {', '.join(removed)}; rebuilding.")
                     continue
             log(f"Correct them in {spec} and run `src2spec build` again.")
             return 1, result
         if result.outcome is Outcome.NO_DEBUGINFO:
+            before = spec.read_text()
             if disable_debuginfo(spec):
                 log("\nThe build installs nothing compiled (e.g. a header-only library), "
-                    "so there is no debuginfo; added %global debug_package %{nil}. "
-                    "Rebuilding.")
-                continue
+                    "so there is no debuginfo; adding %global debug_package %{nil}.")
+                if prompter.review_change(spec, before, "Disable debuginfo and rebuild?",
+                                          routine=True):
+                    continue
+                return 1, result
             log(f"\nrpm found no debug sources even with debuginfo disabled; see "
                 f"{result.build_log}")
             return 1, result
@@ -654,13 +682,7 @@ def run_review(session: Session, result, prompter: Prompter, args) -> bool:
         "ignored": len(report.ignored),
     }
     if report.rebuild and spec.read_text() != before:
-        if prompter.interactive:
-            log("")
-            log(_diff(before, spec.read_text(), spec.name))
-            if not prompter.yes_no("Keep these changes and rebuild?", default=True):
-                spec.write_text(before)
-                return False
-        return True
+        return prompter.review_change(spec, before, "Keep these changes and rebuild?")
     session.data["reviewed"] = str(result.resultdir)
     session.save()
     if args.no_fedora_review:
@@ -687,13 +709,6 @@ def run_review(session: Session, result, prompter: Prompter, args) -> bool:
     if pending:
         log(f"  {pending} item(s) need a manual check; see {report_path}")
     return False
-
-
-def _diff(old: str, new: str, name: str) -> str:
-    import difflib
-    return "".join(difflib.unified_diff(old.splitlines(keepends=True),
-                                        new.splitlines(keepends=True),
-                                        f"a/{name}", f"b/{name}")).rstrip()
 
 
 def _handle_test_failures(result, spec: Path, prompter: Prompter) -> bool:
@@ -724,11 +739,15 @@ def _handle_test_failures(result, spec: Path, prompter: Prompter) -> bool:
         reason = prompter.ask_text("Justification (goes into a spec comment)")
         if reason is None and not prompter.interactive:
             return False
+    before = spec.read_text()
     if choice == "s":
-        return skip_tests(spec, failures.framework, failures.names, reason)
-    if choice == "i":
-        return ignore_test_failures(spec, reason)
-    return disable_tests(spec, reason)
+        changed = skip_tests(spec, failures.framework, failures.names, reason)
+    elif choice == "i":
+        changed = ignore_test_failures(spec, reason)
+    else:
+        changed = disable_tests(spec, reason)
+    return changed and prompter.review_change(spec, before, "Keep this change and rebuild?",
+                                              routine=True)
 
 
 def _handle_network_tests(text: str, spec: Path, prompter: Prompter) -> bool:
@@ -745,9 +764,11 @@ def _handle_network_tests(text: str, spec: Path, prompter: Prompter) -> bool:
         return False
     reason = (prompter.ask_text("Justification [tests require network access]")
               or "tests require network access")
+    before = spec.read_text()
     if disable_tests(spec, reason):
-        log(f"Disabled %check: {reason}")
-        return True
+        log(f"Disabling %check: {reason}")
+        return prompter.review_change(spec, before, "Keep this change and rebuild?",
+                                      routine=True)
     log("Could not find the test command in %check; edit the spec by hand.")
     return False
 
@@ -781,9 +802,13 @@ def _suggest_from_log(result, spec: Path, tree: Path, resolver: Resolver,
     for br, evidence in proposals:
         log(f"  BuildRequires: {br}")
         log(f"      from: {evidence[:100]}")
-    if not prompter.yes_no("Add them to the spec and rebuild?", default=True):
+    chosen = prompter.review_list("Add them to the spec and rebuild?",
+                                  [br for br, _ in proposals], show=False)
+    if not chosen:
         return False
-    added = add_buildrequires(spec, [br for br, _ in proposals])
+    # Remember rejected suggestions too, so the next failure doesn't repeat them.
+    tried.extend(br for br, _ in proposals if br not in chosen)
+    added = add_buildrequires(spec, chosen)
     tried.extend(added)
     return bool(added)
 
@@ -803,14 +828,15 @@ def _disable_from_log(spec: Path, tree: Path, unavailable: list[tuple[str, str]]
         log(f"\n{name} is not available in Fedora Rawhide; it is controlled by the "
             f"Meson option {opt!r}.")
         log(f"    from: {evidence[:100]}")
-        if prompter.yes_no(f"Add {arg} to %meson and rebuild?", default=True):
-            if add_meson_args(spec, [arg]):
-                tried.append(arg)
-                return True
+        before = spec.read_text()
+        tried.append(arg)
+        if add_meson_args(spec, [arg]) and \
+                prompter.review_change(spec, before, f"Add {arg} to %meson and rebuild?"):
+            return True
     return False
 
 
-def _fix_doc_conflict(result, spec: Path) -> bool:
+def _fix_doc_conflict(result, spec: Path, prompter: Prompter) -> bool:
     """Upstream installs docs into %{_pkgdocdir} and the spec uses relative %doc."""
     from .mock import upstream_doc_installs
     from .spec.edit import move_docs_to_install, relative_docs
@@ -820,10 +846,11 @@ def _fix_doc_conflict(result, spec: Path) -> bool:
     if not installed or not rel:
         return False
     keep = [d for d in rel if d.rsplit("/", 1)[-1] not in installed]
+    before = spec.read_text()
     if move_docs_to_install(spec, keep):
-        log("  note: upstream installs documentation into %{_pkgdocdir}, which a relative "
-            "%doc would wipe; installing the remaining docs in %install instead")
-        return True
+        log("\nUpstream installs documentation into %{_pkgdocdir}, which a relative "
+            "%doc would wipe; proposing to install the remaining docs in %install instead.")
+        return prompter.review_change(spec, before, "Apply this change?")
     return False
 
 
@@ -885,6 +912,25 @@ def _resolve_buildrequires(det, resolver: Resolver) -> None:
         else:
             log(f"  - {br}  (nothing in Rawhide provides it)")
     det.buildrequires = kept
+
+
+def _review_buildrequires(det, prompter: Prompter, disabled_before: list[str]) -> None:
+    """Let the user adjust Meson options disabled for unavailable dependencies,
+    and (with --review-all) the BuildRequires list."""
+    args = det.extra.get("meson_args", [])
+    new = [a for a in args if a not in disabled_before]
+    if new:
+        log("\nThese Meson options will be disabled because their dependencies aren't "
+            "in Rawhide:")
+        keep = prompter.review_list("Disable them?", new) or []
+        det.extra["meson_args"] = [a for a in args if a not in new or a in keep] + \
+            [a for a in keep if a not in args]
+    if prompter.review_all:
+        log("\nBuildRequires:")
+        chosen = prompter.review_list("BuildRequires", det.buildrequires,
+                                      allow_reject=False)
+        if chosen is not None:
+            det.buildrequires = chosen
 
 
 def _disable_option(det, option: str) -> bool:
