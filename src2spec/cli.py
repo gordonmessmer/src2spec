@@ -376,6 +376,10 @@ def cmd_new(args: argparse.Namespace) -> int:
     disabled_before = list(_build_args(det))
     _resolve_buildrequires(det, resolver, prompter)
     _review_buildrequires(det, prompter, disabled_before)
+    for entry in REPORT.unavailable:
+        if entry["action"] == "option disabled" and entry["option"] not in _build_args(det):
+            entry.update(action="none", option=None)    # the user kept the option
+    session.data["unavailable"] = REPORT.unavailable
     ctx = _make_context(session, acq, det, tree)
     spec_path = outdir / f"{facts.value('name')}.spec"
     spec_path.write_text(render(ctx))
@@ -528,6 +532,7 @@ def _load_session(outdir: Path) -> Session | None:
         return None
     session = Session.load(outdir)
     REPORT.outdir = str(outdir)
+    REPORT.unavailable = session.data.setdefault("unavailable", [])
     if "spec" in session.data:
         REPORT.spec = str(outdir / session.data["spec"])
     if "spec" not in session.data:
@@ -585,6 +590,7 @@ def run_build(session: Session, prompter: Prompter, args) -> int:
         rc, result = _build_loop(session, prompter, root=args.mock_root,
                                  max_iterations=args.max_iterations,
                                  no_resolve=args.no_resolve)
+        session.save()      # dependencies found unavailable on the way
         if rc != 0 or args.no_review:
             return rc
         if not run_review(session, result, prompter, args):
@@ -605,6 +611,8 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
     runner.check_available()
     resolver = Resolver(available=False if no_resolve else None, extra_repos=repos)
     tried: list[str] = session.data.setdefault("tried_buildrequires", [])
+    # Unavailable dependencies go to the report and the session alike.
+    REPORT.unavailable = session.data.setdefault("unavailable", REPORT.unavailable)
 
     for attempt in range(1, max_iterations + 1):
         result = runner.build(spec, session.sources_dir, _next_resultdir(session),
@@ -620,6 +628,10 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
                 continue
             log("Build succeeded.")
             remove_todo(spec)
+            # Missing dependencies an earlier build stopped on are resolved now.
+            REPORT.unavailable[:] = [e for e in REPORT.unavailable
+                                     if not (e["action"] == "none"
+                                             and e["origin"] in ("build log", "buildroot"))]
             break
         if result.outcome is Outcome.UNPACKAGED:
             _fix_doc_conflict(result, spec, prompter)
@@ -633,6 +645,9 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
             log("\nThese BuildRequires could not be installed in the buildroot:")
             drop = prompter.review_list("Remove them from the spec and rebuild?",
                                         result.unresolved)
+            for br in result.unresolved:
+                REPORT.note_unavailable(br, "buildroot", "No match for argument",
+                                        "removed" if br in (drop or []) else "none")
             if drop:
                 removed = remove_buildrequires(spec, drop)
                 if removed:
@@ -843,6 +858,8 @@ def _suggest_from_log(result, spec: Path, tree: Path, resolver: Resolver,
         return True
     if not proposals:
         for want, evidence in unavailable:
+            REPORT.note_unavailable(" or ".join(want.names), "build log", evidence[:200],
+                                    "none")
             log(f"\nMissing dependency {' or '.join(want.names)} is not in "
                 f"{resolver.describe()}")
             log(f"    from: {evidence[:100]}")
@@ -926,6 +943,8 @@ def _disable_from_log(spec: Path, tree: Path, build_system: str,
         tried.append(arg)
         if add_macro_args(spec, macro, [arg]) and \
                 prompter.review_change(spec, before, f"Add {arg} to %{macro} and rebuild?"):
+            REPORT.note_unavailable(" or ".join(want.names), "build log", evidence[:200],
+                                    "option disabled", arg)
             return True
     return False
 
@@ -1051,8 +1070,12 @@ def _resolve_buildrequires(det, resolver: Resolver, prompter: Prompter | None = 
             opt = options.get(f"{want.kind}:{want.names[0]}")
             if opt and _disable_option(det, opt):
                 log(f"  - {want.origin} {want.names[0]}: {why}; disabling option {opt!r}")
+                REPORT.note_unavailable(" or ".join(want.names), "detection", want.origin,
+                                        "option disabled", _disable_arg(det, opt))
             else:
                 log(f"  ? {want.origin} {' or '.join(want.names)}: {why}")
+                REPORT.note_unavailable(" or ".join(want.names), "detection", want.origin,
+                                        "none")
     missing = [br for br in det.buildrequires
                if br not in _KNOWN_BRS and resolver.exists(br) is False]
     if not missing:
@@ -1068,13 +1091,17 @@ def _resolve_buildrequires(det, resolver: Resolver, prompter: Prompter | None = 
             else (missing if default == "a" else None)) or []
     for br in missing:
         if br in keep:
+            REPORT.note_unavailable(br, "detection", "BuildRequires", "kept")
             continue
         det.buildrequires.remove(br)
         opt = options.get(br)
         if opt and _disable_option(det, opt):
             log(f"  - {br}  (removed; disabling option {opt!r})")
+            REPORT.note_unavailable(br, "detection", "BuildRequires", "option disabled",
+                                    _disable_arg(det, opt))
         else:
             log(f"  - {br}  (removed)")
+            REPORT.note_unavailable(br, "detection", "BuildRequires", "removed")
 
 
 def _review_buildrequires(det, prompter: Prompter, disabled_before: list[str]) -> None:

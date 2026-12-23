@@ -160,6 +160,8 @@ Exit status:
 - the spec path;
 - the last build's outcome and packages;
 - the remaining rpmlint and fedora-review findings;
+- dependencies that no configured repository provides, and what src2spec did
+  about each (disabled the option that needs it, kept it, or removed it);
 - any handoff or Fedora status.
 
 ## Development

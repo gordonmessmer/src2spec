@@ -30,6 +30,23 @@ class Report:
     license_scan: dict[str, Any] | None = None
     fedora_status: list[str] = field(default_factory=list)
     stopped_reason: str | None = None
+    # Dependencies no configured repository provides, for tools that build a
+    # stack around src2spec: {"capability", "origin", "evidence", "action",
+    # "option"}. origin: "detection", "build log" or "buildroot";
+    # action: "option disabled" (option: the argument added), "kept",
+    # "removed" or "none" (the build stopped, or the dependency was optional).
+    unavailable: list[dict[str, Any]] = field(default_factory=list)
+
+    def note_unavailable(self, capability: str, origin: str, evidence: str, action: str,
+                         option: str | None = None) -> None:
+        """Record (or update) an unavailable dependency."""
+        entry = {"capability": capability, "origin": origin, "evidence": evidence,
+                 "action": action, "option": option}
+        for i, old in enumerate(self.unavailable):
+            if old["capability"] == capability:
+                self.unavailable[i] = entry
+                return
+        self.unavailable.append(entry)
 
     def record_build(self, result, nocheck: bool) -> None:
         self.build = {

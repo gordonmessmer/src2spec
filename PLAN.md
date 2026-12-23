@@ -231,10 +231,17 @@ in build logs were reported as unavailable.
 - [ ] Resolve through `mock -r <root> --pm-cmd repoquery ...` so repositories
       defined in a custom `--mock-root` config are seen too (today they need
       `--addrepo` as well).
-- [ ] Log-derived dependencies that no repository provides: offer "keep
-      anyway" with a capability BuildRequire (`pkgconfig(foo)`,
-      `cmake(Foo)`) when the log names one.
-- [ ] Several sessions in order (mock `--chain`) as one command.
+- [x] Not planned: "keep anyway" for log-derived dependencies, and several
+      sessions in order as one command. Both lead toward recursing through a
+      dependency stack: finding each dependency's upstream source, ordering
+      the builds, and rebuilding what depends on what. That's a separate
+      tool's job, one that drives src2spec one package at a time. src2spec
+      supplies the pieces: `--addrepo` with earlier sessions, exit codes,
+      and `--report`, whose `unavailable` list names each dependency no
+      repository provides (capability, origin: detection / build log /
+      buildroot, the evidence, and what src2spec did: option disabled,
+      kept, removed, or none). It's kept in the session, so a later
+      `src2spec build` report includes what detection found.
 
 ## Directory ownership
 

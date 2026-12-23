@@ -3,12 +3,28 @@ import json
 import pytest
 
 from src2spec import review as rv
+from src2spec import cli
 from src2spec.cli import _resolve_buildrequires, main
 from src2spec.detect.buildsys import Detection
 from src2spec.mock import MockRunner
 from src2spec.prompt import Prompter
 from src2spec.repos import ExtraRepo, RepoError, copr_url, describe, resolve_repo
 from src2spec.resolve import Resolver
+
+
+@pytest.fixture
+def fresh_report(monkeypatch):
+    from src2spec.report import Report
+    monkeypatch.setattr(cli, "REPORT", Report())
+
+
+class _Report:
+    """cli.REPORT as it is when a test runs (fresh_report replaces it)."""
+    def __getattr__(self, name):
+        return getattr(cli.REPORT, name)
+
+
+REPORT = _Report()
 
 
 def test_copr_url():
@@ -195,7 +211,7 @@ def test_session_repo_reindexed_and_not_duplicated(meson_tree, tmp_path, monkeyp
     assert len(repos) == 1 and repos[0]["url"].endswith("/mock/2")
 
 
-def test_missing_buildrequires_disable_cmake_and_configure_options():
+def test_missing_buildrequires_disable_cmake_and_configure_options(fresh_report):
     for name, key, option, arg in (
             ("cmake", "cmake_args", "WITH_FOO", "-DWITH_FOO=OFF"),
             ("autotools", "configure_args", "with-foo", "--without-foo")):
@@ -206,9 +222,12 @@ def test_missing_buildrequires_disable_cmake_and_configure_options():
                                Prompter(interactive=False))
         assert det.buildrequires == ["gcc"]
         assert det.extra[key] == [arg]
+        assert REPORT.unavailable[-1] == {
+            "capability": "pkgconfig(libfoo)", "origin": "detection",
+            "evidence": "BuildRequires", "action": "option disabled", "option": arg}
 
 
-def test_log_error_disables_configure_option(tmp_path):
+def test_log_error_disables_configure_option(tmp_path, fresh_report):
     from src2spec.cli import _suggest_from_log
     from src2spec.mock import BuildResult, Outcome
     tree = tmp_path / "src"
@@ -227,6 +246,9 @@ def test_log_error_disables_configure_option(tmp_path):
     assert _suggest_from_log(result, spec, tree, FakeResolver({"pkgconfig(libfoo)"}),
                              Prompter(interactive=False), tried, "autotools")
     assert "%configure --without-foo\n" in spec.read_text()
+    [entry] = REPORT.unavailable
+    assert entry["capability"] == "pkgconfig(libfoo)" and entry["origin"] == "build log"
+    assert entry["action"] == "option disabled" and entry["option"] == "--without-foo"
     # Not offered again.
     assert not _suggest_from_log(result, spec, tree, FakeResolver({"pkgconfig(libfoo)"}),
                                  Prompter(interactive=False), tried, "autotools")
