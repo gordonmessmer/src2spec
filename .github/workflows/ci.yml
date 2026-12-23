@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:rawhide
+    steps:
+      - name: Install dependencies
+        run: >
+          dnf -y install git-core python3-pytest python3-jinja2 python3-specfile
+          fedora-license-data
+      - uses: actions/checkout@v4
+      - name: Run unit tests
+        run: python3 -m pytest -v
+
+  rpm:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:rawhide
+    steps:
+      - name: Install build tools
+        run: dnf -y install git-core rpm-build rpmlint 'dnf5-command(builddep)'
+      - uses: actions/checkout@v4
+      - name: Create the source tarball
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          version=$(rpmspec -q --srpm --qf '%{version}' src2spec.spec)
+          mkdir -p ~/rpmbuild/SOURCES
+          git archive --prefix="src2spec-$version/" \
+            -o ~/rpmbuild/SOURCES/"src2spec-$version.tar.gz" HEAD
+      - name: Install BuildRequires
+        run: |
+          dnf -y builddep src2spec.spec
+          # %generate_buildrequires: install generated BuildRequires until none are missing.
+          for i in 1 2 3 4 5; do
+            rm -f ~/rpmbuild/SRPMS/*.buildreqs.nosrc.rpm
+            rpmbuild -br src2spec.spec && break
+            dnf -y builddep ~/rpmbuild/SRPMS/*.buildreqs.nosrc.rpm
+          done
+      - name: Build
+        run: rpmbuild -ba src2spec.spec
+      - name: rpmlint
+        run: rpmlint -r src2spec.rpmlintrc ~/rpmbuild/SRPMS/*.src.rpm ~/rpmbuild/RPMS/noarch/*.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpms
+          path: |
+            ~/rpmbuild/SRPMS/*.src.rpm
+            ~/rpmbuild/RPMS/noarch/*.rpm
