@@ -1,5 +1,5 @@
 Name:           src2spec
-Version:        0.2.0
+Version:        0.3.0
 Release:        %autorelease
 Summary:        Generate Fedora RPM specs for software outside language registries
 
