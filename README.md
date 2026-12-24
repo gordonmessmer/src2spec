@@ -37,7 +37,7 @@ src2spec needs:
 
 - **always:** Python 3.12 or later, `python3-jinja2`, `python3-specfile`,
   `git` and `fedora-license-data`.
-- **to look up dependencies in the Rawhide repositories:** `dnf`.
+- **to look up dependencies in the build's repositories:** `dnf`.
 - **to scan licenses, build and review:** `mock`, `rpmlint` and `fedora-review`.
 - **to build in mock:** your user must be in the `mock` group.
 
@@ -79,7 +79,8 @@ rerunning the same `new` command resumes the session. `--force` starts over.
 
 Specs use rpmautospec (`%autorelease`, `%autochangelog`) unless you pass
 `--no-autospec`. Builds use `fedora-rawhide-x86_64` unless you pass
-`--mock-root`.
+`--mock-root`. Dependency lookups use the same repositories as the mock
+config, including any extra ones a custom config defines.
 
 ### The build loop
 
@@ -132,7 +133,7 @@ successful build. That lets you build a stack one package at a time:
   build scripts, `configure` and tests run only inside mock.
 - **The network:** network access is limited to downloading the source and
   read-only lookups:
-  - the Rawhide repositories and any you add, via `dnf repoquery`;
+  - the mock config's repositories and any you add, via `dnf repoquery`;
   - registry APIs;
   - Fedora dist-git;
   - Bugzilla.

@@ -15,6 +15,7 @@ def offline(monkeypatch):
     # No mock in unit tests: no scancode run, no license-validate subprocess.
     monkeypatch.setattr(cli.licscan, "run_scancode", _no_scancode)
     monkeypatch.setattr(cli.licenses, "license_validate", lambda expr: None)
+    monkeypatch.setattr(cli, "mock_repos", lambda *a, **k: None)
 
 
 def _no_scancode(*a, **k):

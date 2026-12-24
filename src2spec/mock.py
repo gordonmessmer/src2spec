@@ -178,6 +178,72 @@ class MockRunner:
         return empty_dirs(self.root)
 
 
+@dataclass
+class MockRepos:
+    """The repositories a mock config builds from, as a reposdir for the host's
+    dnf, so src2spec's lookups see what the build sees."""
+    root: str
+    reposdir: Path
+    ids: list[str]
+    releasever: str
+    arch: str
+
+
+def _config_values(text: str) -> dict:
+    """config_opts['key'] = value statements from `mock --debug-config-expanded`
+    (values may continue over several lines)."""
+    import ast
+    values, key, buf = {}, None, []
+
+    def flush():
+        if key is not None:
+            try:
+                values[key] = ast.literal_eval("\n".join(buf))
+            except (ValueError, SyntaxError):
+                pass
+    for line in text.splitlines():
+        m = re.match(r"^config_opts\['([^']+)'\] = (.*)$", line)
+        if m:
+            flush()
+            key, buf = m[1], [m[2]]
+        elif key is not None:
+            buf.append(line)
+    flush()
+    return values
+
+
+def mock_repos(root: str, dest: Path, run=None) -> MockRepos | None:
+    """Write the enabled repositories of mock config `root` to dest/mock.repo;
+    None if mock can't tell."""
+    import configparser
+    run = run or subprocess.run
+    try:
+        proc = run(["mock", "-r", root, "--debug-config-expanded"],
+                   capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    opts = _config_values(proc.stdout)
+    conf = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        conf.read_string(opts.get("dnf.conf", ""))
+    except configparser.Error:
+        return None
+    ids = [name for name in conf.sections() if name != "main"
+           and conf[name].get("enabled", "1").strip().lower() not in ("0", "false", "no")]
+    if not ids or not opts.get("releasever"):
+        return None
+    dest.mkdir(parents=True, exist_ok=True)
+    out = configparser.ConfigParser(interpolation=None)
+    for name in ids:
+        out[name] = dict(conf[name])
+    with open(dest / "mock.repo", "w") as f:
+        out.write(f)
+    return MockRepos(root, dest, ids, str(opts["releasever"]),
+                     str(opts.get("target_arch") or ""))
+
+
 # rpm >= 4.20 puts the buildroot in the build directory; older rpm (EPEL
 # chroots) in BUILDROOT/<nvr>.
 _EMPTY_DIRS_SH = ('for d in /builddir/build/BUILD/*/BUILDROOT /builddir/build/BUILDROOT/*; do '

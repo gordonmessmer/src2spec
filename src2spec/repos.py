@@ -97,8 +97,9 @@ def source_key(arg: str) -> str:
     return str(Path(arg).expanduser().resolve())
 
 
-def describe(repos: list[ExtraRepo]) -> str:
-    """'Rawhide' or 'Rawhide and 2 extra repositories', for messages."""
+def describe(repos: list[ExtraRepo], base: str = "Rawhide") -> str:
+    """'Rawhide' or 'Rawhide and 2 extra repositories', for messages; `base`
+    names the mock config when its repositories are used."""
     if not repos:
-        return "Rawhide"
-    return f"Rawhide and {len(repos)} extra repositor{'y' if len(repos) == 1 else 'ies'}"
+        return base
+    return f"{base} and {len(repos)} extra repositor{'y' if len(repos) == 1 else 'ies'}"

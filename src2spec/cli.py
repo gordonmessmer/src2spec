@@ -22,7 +22,7 @@ from .detect.registry import find_registry_matches
 from .detect.buildsys import available_names, detect_build_systems
 from .files import (DEBUG_DIRS, ancestor_dirs, harvest, owned_elsewhere,
                     undo_header_only)
-from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome
+from .mock import DEFAULT_ROOT, MockError, MockRunner, Outcome, mock_repos
 from .prompt import Prompter, PromptError
 from .report import EXIT_FAILED, EXIT_OK, EXIT_STOPPED, Report
 from .repos import ExtraRepo, RepoError, copr_url, resolve_repo, source_key
@@ -372,7 +372,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     # 4. Render
     for note in det.notes:
         log(f"  note: {note}")
-    resolver = Resolver(available=False if args.no_resolve else None, extra_repos=repos)
+    resolver = _make_resolver(session, args.mock_root, args.no_resolve, repos)
     disabled_before = list(_build_args(det))
     _resolve_buildrequires(det, resolver, prompter)
     _review_buildrequires(det, prompter, disabled_before)
@@ -576,6 +576,19 @@ def _next_resultdir(session: Session) -> Path:
     return base / str(n)
 
 
+def _make_resolver(session: Session, root: str, no_resolve: bool, repos) -> Resolver:
+    """Look dependencies up in the repositories the mock config builds from
+    (plus the extra ones), so the answers match the build; Rawhide when the
+    config can't be read."""
+    if no_resolve:
+        return Resolver(available=False, extra_repos=repos)
+    base = mock_repos(root, session.state_dir / "repos") if shutil.which("mock") else None
+    if base is None and root != DEFAULT_ROOT:
+        log(f"  note: couldn't read the repositories of mock config {root}; looking up "
+            "dependencies in Rawhide instead")
+    return Resolver(extra_repos=repos, base=base)
+
+
 def _record(session: Session, result, nocheck: bool) -> None:
     REPORT.record_build(result, nocheck)
     session.data.setdefault("builds", []).append({
@@ -609,7 +622,7 @@ def _build_loop(session: Session, prompter: Prompter, *, root: str,
     repos = _saved_repos(session)
     runner = MockRunner(root=root, log=log, addrepos=[r.mock_arg for r in repos])
     runner.check_available()
-    resolver = Resolver(available=False if no_resolve else None, extra_repos=repos)
+    resolver = _make_resolver(session, root, no_resolve, repos)
     tried: list[str] = session.data.setdefault("tried_buildrequires", [])
     # Unavailable dependencies go to the report and the session alike.
     REPORT.unavailable = session.data.setdefault("unavailable", REPORT.unavailable)

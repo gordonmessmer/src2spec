@@ -252,3 +252,56 @@ def test_log_error_disables_configure_option(tmp_path, fresh_report):
     # Not offered again.
     assert not _suggest_from_log(result, spec, tree, FakeResolver({"pkgconfig(libfoo)"}),
                                  Prompter(interactive=False), tried, "autotools")
+
+
+DEBUG_CONFIG = r"""config_opts['root'] = 'fedora-43-x86_64'
+config_opts['dnf.conf'] = ('\n'
+ '[main]\n'
+ 'reposdir=/dev/null\n'
+ '\n'
+ '[local]\n'
+ 'name=local\n'
+ 'baseurl=https://kojipkgs.fedoraproject.org/repos/f43-build/latest/$basearch/\n'
+ 'enabled=False\n'
+ '\n'
+ '[fedora]\n'
+ 'name=fedora\n'
+ 'metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch\n'
+ 'gpgkey=file:///usr/share/distribution-gpg-keys/fedora/RPM-GPG-KEY-fedora-43-primary\n'
+ '\n'
+ '[updates]\n'
+ 'name=updates\n'
+ 'metalink=https://mirrors.fedoraproject.org/metalink?repo=updates-released-f$releasever&arch=$basearch\n'
+ '\n'
+ '[updates-testing]\n'
+ 'name=updates-testing\n'
+ 'enabled=0\n')
+config_opts['releasever'] = '43'
+config_opts['target_arch'] = 'aarch64'
+"""
+
+
+def test_mock_repos_from_debug_config(tmp_path):
+    from src2spec.mock import mock_repos
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"returncode": 0, "stdout": DEBUG_CONFIG})()
+    base = mock_repos("fedora-43-aarch64", tmp_path / "repos", run=run)
+    assert calls == [["mock", "-r", "fedora-43-aarch64", "--debug-config-expanded"]]
+    assert base.ids == ["fedora", "updates"] and base.releasever == "43"
+    text = (tmp_path / "repos" / "mock.repo").read_text()
+    assert "[fedora]" in text and "fedora-$releasever" in text and "[local]" not in text
+
+    r = Resolver(available=True, base=base,
+                 extra_repos=[ExtraRepo("src2spec-extra-1", "https://e.org/r/", "x")])
+    args = r._repo_args()
+    assert f"--setopt=reposdir={tmp_path / 'repos'}" in args
+    assert "--releasever=43" in args and "--repo=fedora" in args and "--repo=updates" in args
+    assert "--forcearch=aarch64" in args and "--repo=rawhide" not in args
+    assert "--repo=src2spec-extra-1" in args
+    assert r.describe() == "fedora-43-aarch64 and 1 extra repository"
+
+    fail = lambda cmd, **kw: type("P", (), {"returncode": 1, "stdout": ""})()
+    assert mock_repos("nope", tmp_path / "x", run=fail) is None

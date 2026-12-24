@@ -228,9 +228,16 @@ in build logs were reported as unavailable.
 - [x] Messages say "not in Rawhide and N extra repositories" and suggest
       building the dependency first and passing it with `--addrepo`; the
       already-packaged / retired checks stay Fedora-specific and advisory.
-- [ ] Resolve through `mock -r <root> --pm-cmd repoquery ...` so repositories
-      defined in a custom `--mock-root` config are seen too (today they need
-      `--addrepo` as well).
+- [x] Lookups use the mock config's repositories: `mock -r <root>
+      --debug-config-expanded` gives the expanded dnf.conf; its enabled
+      repositories go to a reposdir in the session (`.src2spec/repos/`), and
+      the host's dnf queries them with that releasever (and `--forcearch` for
+      other architectures). So `--mock-root fedora-43-x86_64` or an EPEL root
+      no longer looks dependencies and directory owners up in Rawhide, and a
+      custom config's own repositories are seen without `--addrepo`. Falls
+      back to the host's Rawhide repository (with a note for non-default
+      roots) when the config can't be read. Faster than running repoquery
+      inside the chroot, which costs mock's startup per query.
 - [x] Not planned: "keep anyway" for log-derived dependencies, and several
       sessions in order as one command. Both lead toward recursing through a
       dependency stack: finding each dependency's upstream source, ordering

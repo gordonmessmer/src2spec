@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import platform
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -25,16 +26,26 @@ class Resolver:
     cache: dict[str, list[str]] = field(default_factory=dict)
     available: bool | None = None
     extra_repos: list = field(default_factory=list)   # repos.ExtraRepo
+    # The mock config's repositories (mock.MockRepos); without it, the host's
+    # Rawhide repository.
+    base: object = None
 
     def _repo_args(self) -> list[str]:
-        args = [f"--repo={self.repo}", f"--releasever={self.releasever}"]
+        if self.base is not None:
+            b = self.base
+            args = [f"--setopt=reposdir={b.reposdir}", f"--releasever={b.releasever}"]
+            args += [f"--repo={i}" for i in b.ids]
+            if b.arch and b.arch != platform.machine():
+                args.append(f"--forcearch={b.arch}")
+        else:
+            args = [f"--repo={self.repo}", f"--releasever={self.releasever}"]
         for r in self.extra_repos:
             args += [f"--repofrompath={r.id},{r.url}", f"--repo={r.id}"]
         return args
 
     def describe(self) -> str:
         from .repos import describe
-        return describe(self.extra_repos)
+        return describe(self.extra_repos, self.base.root if self.base else "Rawhide")
 
     def _query(self, cap: str) -> list[str] | None:
         cmd = ["dnf", "-q", "repoquery", *self._repo_args(), "--whatprovides", cap,
